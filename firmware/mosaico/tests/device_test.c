@@ -137,6 +137,15 @@ static void antigravity_source_is_accepted_for_sessions_and_usage(void) {
              "\"reset_label\":\"16:28\",\"status\":\"known\"}]}]}",
              0) == RG_SNAPSHOT);
   assert(rg_commit(&d));
+  assert(receive(&d,
+                 "{\"type\":\"snapshot\",\"generation\":\"g1\",\"version\":2,"
+                 "\"led_enabled\":false,\"sessions\":[],\"usage\":[]}",
+                 1) == RG_SNAPSHOT);
+  assert(rg_commit(&d));
+  assert(receive(&d,
+                 "{\"type\":\"snapshot\",\"generation\":\"g1\",\"version\":3,"
+                 "\"led_enabled\":\"yes\",\"sessions\":[],\"usage\":[]}",
+                 2) == RG_ERROR);
   rg_clear(&d);
 }
 int main(void) {

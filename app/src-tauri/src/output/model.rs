@@ -8,11 +8,26 @@ pub struct Pet {
     pub slot: u32,
     pub model: Value,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+fn default_led_enabled() -> bool {
+    true
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OutputSnapshot {
     pub pets: Vec<Pet>,
     pub desktop_usage: Vec<Value>,
     pub device_usage: Vec<Value>,
+    #[serde(default = "default_led_enabled")]
+    pub led_enabled: bool,
+}
+impl Default for OutputSnapshot {
+    fn default() -> Self {
+        Self {
+            pets: Vec::new(),
+            desktop_usage: Vec::new(),
+            device_usage: Vec::new(),
+            led_enabled: true,
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Call {
@@ -92,7 +107,7 @@ impl OutputSnapshot {
             }
             usage.push(json!({"id":bounded(g,"id",192)?,"source":source,"label":bounded(g,"label",128)?,"updated_label":bounded(g,"updated_label",80)?,"windows":projected}));
         }
-        let out = json!({"type":"snapshot","generation":generation,"version":version,"sessions":sessions,"usage":usage});
+        let out = json!({"type":"snapshot","generation":generation,"version":version,"led_enabled":self.led_enabled,"sessions":sessions,"usage":usage});
         super::protocol::encode(&out)?;
         Ok(out)
     }
@@ -185,5 +200,18 @@ mod tests {
         let mut s = snapshot();
         s.pets[0].model["project"] = json!("x".repeat(65536));
         assert!(s.wire("g", 1).is_err());
+    }
+
+    #[test]
+    fn wire_encodes_led_enabled_and_defaults_to_true() {
+        let parsed: OutputSnapshot =
+            serde_json::from_value(json!({"pets":[],"desktop_usage":[],"device_usage":[]}))
+                .unwrap();
+        assert!(parsed.led_enabled);
+        assert_eq!(parsed.wire("g", 1).unwrap()["led_enabled"], true);
+
+        let mut off = snapshot();
+        off.led_enabled = false;
+        assert_eq!(off.wire("g", 2).unwrap()["led_enabled"], false);
     }
 }

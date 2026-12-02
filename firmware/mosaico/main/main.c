@@ -15,6 +15,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "hal/usb_utmi_ll.h"
+#include "interact_hw.h"
 #include "tinyusb.h"
 #include "tinyusb_cdc_acm.h"
 #include "tinyusb_default_config.h"
@@ -49,6 +50,7 @@ static void fail_closed(void) {
 }
 static void quiet(void) {
   rg_audio_authorize(0);
+  rg_interact_set_active(false);
   if (showing && !rg_ui_active(false))
     fail_closed();
   showing = false;
@@ -136,6 +138,7 @@ static bool consume(const char *bytes, size_t size, void *context) {
   case RG_SNAPSHOT: {
     if (!rg_ui_apply(device.candidate) || !rg_commit(&device))
       return false;
+    rg_interact_apply_snapshot(device.snapshot, rg_now());
     if (!cJSON_GetArraySize(
             cJSON_GetObjectItemCaseSensitive(device.snapshot, "sessions")))
       rg_audio_authorize(0);
@@ -156,6 +159,7 @@ static bool consume(const char *bytes, size_t size, void *context) {
       return false;
     }
     showing = true;
+    rg_interact_set_active(true);
     rg_audio_authorize((uint32_t)device.lease_deadline);
     break;
   default:
@@ -284,5 +288,6 @@ void app_main(void) {
   configASSERT(xTaskCreate(rg_audio_task, "rg_audio", 4096, NULL, 6, NULL) ==
                pdPASS);
   configASSERT(xTaskCreate(guard, "rg_guard", 4096, NULL, 10, NULL) == pdPASS);
+  rg_interact_start();
   atomic_store(&boot_phase, BOOT_RUNNING);
 }
