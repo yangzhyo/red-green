@@ -4,13 +4,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define RG_LED_COUNT 6U
+// 灯语仅使用模块顶部 4 颗 WS2812（LED0..3）；按键下方 2 颗（LED4..5）预留给未来按键交互。
+#define RG_LED_COUNT 4U
+#define RG_LED_HW_COUNT 6U
 #define RG_LED_MAX_SESSIONS 32U
 #define RG_LED_ID_MAX 33U
 
-#define RG_LED_SCALE_MIN 8U
-#define RG_LED_SCALE_MAX 48U
-#define RG_LED_SCALE_FALLBACK 24U
+#define RG_LED_SCALE_MIN 3U
+#define RG_LED_SCALE_MAX 8U
+#define RG_LED_SCALE_FALLBACK 5U
 
 // 枚举值按全局紧急度升序排列，便于直接比较优先级。
 typedef enum {

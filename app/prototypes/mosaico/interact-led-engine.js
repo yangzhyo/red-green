@@ -1,9 +1,9 @@
 // 与 Issue #52 设计方案 1:1 对齐的纯灯语状态机 + GL5506 调光 + 30s 全空闲熄屏模型。
 globalThis.INTERACT_LED = (function () {
   var LED_COUNT = 6;
-  var SCALE_MIN = 8;
-  var SCALE_MAX = 48;
-  var SCALE_FALLBACK = 24;
+  var SCALE_MIN = 3;
+  var SCALE_MAX = 8;
+  var SCALE_FALLBACK = 5;
   var IDLE_TIMEOUT_MS = 30000;
 
   var STATES = {
@@ -28,7 +28,7 @@ globalThis.INTERACT_LED = (function () {
       // GL5506 平滑调光状态
       ldrLevel: 55,
       ldrFiltered: 55,
-      scale: 30,
+      scale: 6,
       adcFailed: false,
       lastLdrTick: now,
       // 全空闲 30s 熄屏状态（对齐 firmware/mosaico/main/idle_screen.c）

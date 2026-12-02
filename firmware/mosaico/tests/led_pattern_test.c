@@ -90,7 +90,7 @@ static void test_low_priority_change_pulse_and_exit(void) {
 
   // t=5150ms 脉冲峰值：绿通道主导（翡翠绿 RGB(24,214,132)）
   rg_led_render(&s, 5150, true, out);
-  assert(out[0].g > out[0].r && out[5].g > out[5].r);
+  assert(out[0].g > out[0].r && out[RG_LED_COUNT - 1].g > out[RG_LED_COUNT - 1].r);
 
   // t=5650ms 脉冲结束，落回 awaiting（玫红 RGB(255,24,68)，红通道主导）
   // 5650 % 1500 = 1150 -> 处于 25% 底亮段
@@ -169,11 +169,11 @@ static void test_light_dimming_and_32_cap(void) {
   rg_led_init(&s);
   assert(s.scale == RG_LED_SCALE_FALLBACK);
 
-  // 首次读到最暗 0 -> 立刻对齐下限 8
+  // 首次读到最暗 0 -> 立刻对齐下限 3
   rg_led_update_light(&s, 0);
   assert(s.scale == RG_LED_SCALE_MIN);
 
-  // 突增到最亮 100 -> 每次最多爬坡 +1，最终精确到达上限 48 且不越界
+  // 突增到最亮 100 -> 每次最多爬坡 +1，最终精确到达上限 8 且不越界
   uint8_t prev = s.scale;
   for (int i = 0; i < 120; i++) {
     rg_led_update_light(&s, 100);
@@ -183,7 +183,7 @@ static void test_light_dimming_and_32_cap(void) {
   }
   assert(s.scale == RG_LED_SCALE_MAX);
 
-  // 回落到最暗 0 -> 每次最多降 1，最终精确到达下限 8
+  // 回落到最暗 0 -> 每次最多降 1，最终精确到达下限 3
   for (int i = 0; i < 120; i++) {
     rg_led_update_light(&s, 0);
     assert(s.scale <= prev && prev - s.scale <= 1);
@@ -192,7 +192,7 @@ static void test_light_dimming_and_32_cap(void) {
   }
   assert(s.scale == RG_LED_SCALE_MIN);
 
-  // 异常降级回退默认值 24
+  // 异常降级回退默认值 5
   rg_led_reset_light(&s);
   assert(s.scale == RG_LED_SCALE_FALLBACK);
 

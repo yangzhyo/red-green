@@ -39,10 +39,11 @@ static const char *TAG = "rg_interact";
 #define INTERACT_ADC_ATTEN ADC_ATTEN_DB_12
 #endif
 
-// 右槽物理旋转 180 度；首测实机核对物理灯珠顺序后按需微调。
+// 物理串联前 4 颗（0..3）为顶部灯带，后 2 颗（4..5）位于按键下方、固定置灭预留给未来按键交互。
+// 右槽物理旋转 180 度，因此顶部 4 颗逻辑顺序倒置。
 static const uint8_t k_slot_led_map[BSP_SUBBOARD_SLOT_COUNT][RG_LED_COUNT] = {
-    {0, 1, 2, 3, 4, 5},
-    {5, 4, 3, 2, 1, 0},
+    {0, 1, 2, 3},
+    {3, 2, 1, 0},
 };
 
 static StaticSemaphore_t s_lock_storage;
@@ -105,7 +106,8 @@ static bool probe_interact_eeprom(i2c_master_bus_handle_t bus,
 static bool send_leds(hw_ctx_t *hw, const rg_rgb leds[RG_LED_COUNT]) {
   if (!hw->rmt_chan || !hw->rmt_enc)
     return false;
-  uint8_t grb[RG_LED_COUNT * 3U];
+  // 发送完整 6 颗串联帧：仅填充顶部 4 颗，按键下方 LED4/LED5 显式输出 (0,0,0)。
+  uint8_t grb[RG_LED_HW_COUNT * 3U] = {0};
   const uint8_t *map = k_slot_led_map[hw->slot];
   for (size_t i = 0; i < RG_LED_COUNT; i++) {
     uint8_t dst = map[i];

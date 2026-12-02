@@ -177,16 +177,12 @@ void rg_led_update_light(rg_led_state *s, uint8_t light_level) {
     s->light_valid = true;
     return;
   }
-  // 250 ms 周期下 alpha = 1/8，对应时间常数 tau 约 2 s；端点允许跨过死区以精确触达 8..48。
+  // 250 ms 周期下 alpha = 1/8，对应时间常数 tau 约 2 s；低亮区间 3..8 每步最多爬坡 ±1。
   s->light_q8 = (s->light_q8 * 7 + (int32_t)target * 256 + 4) / 8;
   int32_t filtered = (s->light_q8 + 128) / 256;
-  if (s->scale < RG_LED_SCALE_MAX &&
-      (filtered >= (int32_t)s->scale + 2 ||
-       filtered == (int32_t)RG_LED_SCALE_MAX)) {
+  if (s->scale < RG_LED_SCALE_MAX && filtered > (int32_t)s->scale) {
     s->scale++;
-  } else if (s->scale > RG_LED_SCALE_MIN &&
-             (filtered <= (int32_t)s->scale - 2 ||
-              filtered == (int32_t)RG_LED_SCALE_MIN)) {
+  } else if (s->scale > RG_LED_SCALE_MIN && filtered < (int32_t)s->scale) {
     s->scale--;
   }
 }
@@ -224,12 +220,12 @@ static uint8_t steady_level(rg_led_kind kind, uint64_t now, size_t idx) {
     return (uint8_t)(166U + (((uint16_t)wave_cos01(phase) * 89U + 127U) / 255U));
   }
   case RG_LED_RUNNING: {
-    uint32_t shifted = (uint32_t)((now + (uint64_t)idx * 533ULL) % 3200ULL);
+    uint32_t shifted = (uint32_t)((now + (uint64_t)idx * 800ULL) % 3200ULL);
     uint8_t phase = (uint8_t)(((uint32_t)shifted * 256U) / 3200U);
     return (uint8_t)(89U + (((uint16_t)wave_cos01(phase) * 128U + 127U) / 255U));
   }
   case RG_LED_IDLE:
-    return 51U; // 亮屏窗内 20% 恒定微光
+    return 102U; // 亮屏窗内极柔和微光（配合 3..8 全局缩放在暗光下仍可辨认）
   default:
     return 0U;
   }
@@ -244,15 +240,15 @@ static uint8_t pulse_weight(rg_led_kind pulse_kind, uint32_t dt, uint32_t dur,
     uint32_t rem = dur - dt;
     return (uint8_t)((rem * 140U) / 300U);
   }
-  // 非空闲 650 ms：前 150 ms 沿 6 颗灯错峰扫亮，后 500 ms 余弦平滑混合回常驻态势
+  // 非空闲 650 ms：前 150 ms 沿顶部 4 颗灯错峰扫亮，后 500 ms 余弦平滑混合回常驻态势
   if (dt < 150U) {
-    uint32_t start = (uint32_t)idx * 20U;
+    uint32_t start = (uint32_t)idx * 30U;
     if (dt <= start)
       return 0U;
     uint32_t local = dt - start;
-    if (local >= 50U)
+    if (local >= 60U)
       return 255U;
-    return (uint8_t)((local * 255U) / 50U);
+    return (uint8_t)((local * 255U) / 60U);
   }
   uint8_t phase = (uint8_t)(128U + (((dt - 150U) * 128U) / 500U));
   return wave_cos01(phase);
