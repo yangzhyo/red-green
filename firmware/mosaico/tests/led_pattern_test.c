@@ -173,7 +173,7 @@ static void test_light_dimming_and_32_cap(void) {
   rg_led_update_light(&s, 0);
   assert(s.scale == RG_LED_SCALE_MIN);
 
-  // 突增到最亮 100 -> 每次最多爬坡 +1，缓慢过渡且不超过 48
+  // 突增到最亮 100 -> 每次最多爬坡 +1，最终精确到达上限 48 且不越界
   uint8_t prev = s.scale;
   for (int i = 0; i < 120; i++) {
     rg_led_update_light(&s, 100);
@@ -181,7 +181,16 @@ static void test_light_dimming_and_32_cap(void) {
     assert(s.scale <= RG_LED_SCALE_MAX);
     prev = s.scale;
   }
-  assert(s.scale >= RG_LED_SCALE_MAX - 1);
+  assert(s.scale == RG_LED_SCALE_MAX);
+
+  // 回落到最暗 0 -> 每次最多降 1，最终精确到达下限 8
+  for (int i = 0; i < 120; i++) {
+    rg_led_update_light(&s, 0);
+    assert(s.scale <= prev && prev - s.scale <= 1);
+    assert(s.scale >= RG_LED_SCALE_MIN);
+    prev = s.scale;
+  }
+  assert(s.scale == RG_LED_SCALE_MIN);
 
   // 异常降级回退默认值 24
   rg_led_reset_light(&s);

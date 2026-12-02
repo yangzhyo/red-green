@@ -177,12 +177,16 @@ void rg_led_update_light(rg_led_state *s, uint8_t light_level) {
     s->light_valid = true;
     return;
   }
-  // 250 ms 周期下 alpha = 1/8，对应时间常数 tau 约 2 s。
+  // 250 ms 周期下 alpha = 1/8，对应时间常数 tau 约 2 s；端点允许跨过死区以精确触达 8..48。
   s->light_q8 = (s->light_q8 * 7 + (int32_t)target * 256 + 4) / 8;
   int32_t filtered = (s->light_q8 + 128) / 256;
-  if (filtered >= (int32_t)s->scale + 2 && s->scale < RG_LED_SCALE_MAX) {
+  if (s->scale < RG_LED_SCALE_MAX &&
+      (filtered >= (int32_t)s->scale + 2 ||
+       filtered == (int32_t)RG_LED_SCALE_MAX)) {
     s->scale++;
-  } else if (filtered <= (int32_t)s->scale - 2 && s->scale > RG_LED_SCALE_MIN) {
+  } else if (s->scale > RG_LED_SCALE_MIN &&
+             (filtered <= (int32_t)s->scale - 2 ||
+              filtered == (int32_t)RG_LED_SCALE_MIN)) {
     s->scale--;
   }
 }

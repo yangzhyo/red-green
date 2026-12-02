@@ -11,7 +11,7 @@ use std::{
     process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
-        LazyLock, Mutex,
+        Arc, LazyLock, Mutex,
     },
 };
 use tauri::{
@@ -104,6 +104,27 @@ fn led_menu_label(enabled: bool) -> &'static str {
     }
 }
 
+fn toggle_mosaico_led(
+    app_handle: &tauri::AppHandle,
+    led_state: &Arc<AtomicBool>,
+    led_toggle: &CheckMenuItem<tauri::Wry>,
+) {
+    let next = !led_state.load(Ordering::SeqCst);
+    led_state.store(next, Ordering::SeqCst);
+    let _ = led_toggle.set_checked(next);
+    let _ = led_toggle.set_text(led_menu_label(next));
+    if let Err(error) = settings::save(&MosaicoSettings { led_enabled: next }) {
+        super::dbg_log(&format!("mosaico 灯语设置保存失败：{error}"));
+    }
+    let sender = app_handle.state::<Control>().0.clone();
+    if sender.try_send(OutputCommand::SetLedEnabled(next)).is_err() {
+        let latest = Arc::clone(led_state);
+        std::thread::spawn(move || {
+            let _ = sender.send(OutputCommand::SetLedEnabled(latest.load(Ordering::SeqCst)));
+        });
+    }
+}
+
 pub fn install(app: &App, initial_led_enabled: bool) -> tauri::Result<()> {
     let item =
         |id: &str, label: &str, enabled| MenuItem::with_id(app, id, label, enabled, None::<&str>);
@@ -160,7 +181,7 @@ pub fn install(app: &App, initial_led_enabled: bool) -> tauri::Result<()> {
         }
     });
     let service = Mutex::new(None::<Reader>);
-    let led_state = AtomicBool::new(initial_led_enabled);
+    let led_state = Arc::new(AtomicBool::new(initial_led_enabled));
     TrayIconBuilder::with_id("red-green")
         .icon(tauri::include_image!("icons/app-menu-template.png"))
         .icon_as_template(true)
@@ -168,19 +189,7 @@ pub fn install(app: &App, initial_led_enabled: bool) -> tauri::Result<()> {
         .menu(&menu)
         .on_menu_event(move |app_handle, event| {
             if event.id.as_ref() == "mosaico-led-toggle" {
-                let next = !led_state.load(Ordering::Relaxed);
-                led_state.store(next, Ordering::Relaxed);
-                let _ = led_toggle.set_checked(next);
-                let _ = led_toggle.set_text(led_menu_label(next));
-                if let Err(error) = settings::save(&MosaicoSettings { led_enabled: next }) {
-                    super::dbg_log(&format!("mosaico 灯语设置保存失败：{error}"));
-                }
-                let sender = app_handle.state::<Control>().0.clone();
-                if sender.try_send(OutputCommand::SetLedEnabled(next)).is_err() {
-                    std::thread::spawn(move || {
-                        let _ = sender.send(OutputCommand::SetLedEnabled(next));
-                    });
-                }
+                toggle_mosaico_led(app_handle, &led_state, &led_toggle);
                 return;
             }
             let mut active = service.lock().unwrap();

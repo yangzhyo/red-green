@@ -63,6 +63,15 @@ impl<D: Desktop> Engine<D> {
     pub fn refresh(&mut self) {
         self.dirty = true;
     }
+    fn wire_current(&mut self, now: u64) -> Result<Value, String> {
+        match self.snapshot.wire(&self.generation, self.version) {
+            Ok(wire) => Ok(wire),
+            Err(e) => {
+                self.disconnected(now);
+                Err(e)
+            }
+        }
+    }
     pub fn set_led_enabled(&mut self, enabled: bool, now: u64) -> Result<Vec<Value>, String> {
         if self.led_enabled == enabled {
             return Ok(vec![]);
@@ -77,13 +86,7 @@ impl<D: Desktop> Engine<D> {
         if !self.has_peer() {
             return Ok(vec![]);
         }
-        match self.snapshot.wire(&self.generation, self.version) {
-            Ok(wire) => Ok(vec![wire]),
-            Err(e) => {
-                self.disconnected(now);
-                Err(e)
-            }
-        }
+        Ok(vec![self.wire_current(now)?])
     }
     pub fn sent(&mut self, now: u64) {
         self.coordinator.sent(now);
@@ -113,12 +116,9 @@ impl<D: Desktop> Engine<D> {
         let mut out = vec![];
         let mut wire_error = None;
         if changed && self.has_peer() {
-            match self.snapshot.wire(&self.generation, self.version) {
+            match self.wire_current(now) {
                 Ok(wire) => out.push(wire),
-                Err(e) => {
-                    self.disconnected(now);
-                    wire_error = Some(e);
-                }
+                Err(e) => wire_error = Some(e),
             }
         }
         if now.saturating_sub(submitted) > 2000 {
