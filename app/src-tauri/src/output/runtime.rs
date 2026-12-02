@@ -27,13 +27,19 @@ pub struct Engine<D: Desktop> {
     nonce: u64,
     memory: Option<super::memory::MemoryObservation>,
     memory_uptime: Option<u64>,
+    led_enabled: bool,
 }
 impl<D: Desktop> Engine<D> {
     pub fn new(desktop: D, now: u64) -> Self {
+        Self::with_led_enabled(desktop, now, true)
+    }
+    pub fn with_led_enabled(desktop: D, now: u64, led_enabled: bool) -> Self {
+        let mut snapshot = OutputSnapshot::default();
+        snapshot.led_enabled = led_enabled;
         Self {
             desktop,
             coordinator: Coordinator::new(now),
-            snapshot: OutputSnapshot::default(),
+            snapshot,
             version: 0,
             generation: String::new(),
             boot: None,
@@ -42,6 +48,7 @@ impl<D: Desktop> Engine<D> {
             nonce: 0,
             memory: None,
             memory_uptime: None,
+            led_enabled,
         }
     }
     pub fn take_memory(&mut self) -> Option<super::memory::MemoryObservation> {
@@ -56,6 +63,31 @@ impl<D: Desktop> Engine<D> {
     pub fn refresh(&mut self) {
         self.dirty = true;
     }
+    fn wire_current(&mut self, now: u64) -> Result<Value, String> {
+        match self.snapshot.wire(&self.generation, self.version) {
+            Ok(wire) => Ok(wire),
+            Err(e) => {
+                self.disconnected(now);
+                Err(e)
+            }
+        }
+    }
+    pub fn set_led_enabled(&mut self, enabled: bool, now: u64) -> Result<Vec<Value>, String> {
+        if self.led_enabled == enabled {
+            return Ok(vec![]);
+        }
+        self.led_enabled = enabled;
+        self.snapshot.led_enabled = enabled;
+        if self.version == 0 {
+            return Ok(vec![]);
+        }
+        self.version += 1;
+        self.coordinator.update_version(self.version);
+        if !self.has_peer() {
+            return Ok(vec![]);
+        }
+        Ok(vec![self.wire_current(now)?])
+    }
     pub fn sent(&mut self, now: u64) {
         self.coordinator.sent(now);
     }
@@ -64,7 +96,7 @@ impl<D: Desktop> Engine<D> {
     }
     pub fn submit(
         &mut self,
-        s: OutputSnapshot,
+        mut s: OutputSnapshot,
         calls: Vec<Call>,
         now: u64,
         submitted: u64,
@@ -72,6 +104,7 @@ impl<D: Desktop> Engine<D> {
         if std::env::var_os("RED_GREEN_MOSAICO_TRACE").is_some() {
             eprintln!("mosaico model now={now} submitted={submitted}");
         }
+        s.led_enabled = self.led_enabled;
         let changed = self.snapshot != s || self.version == 0;
         self.snapshot = s;
         if changed {
@@ -83,12 +116,9 @@ impl<D: Desktop> Engine<D> {
         let mut out = vec![];
         let mut wire_error = None;
         if changed && self.has_peer() {
-            match self.snapshot.wire(&self.generation, self.version) {
+            match self.wire_current(now) {
                 Ok(wire) => out.push(wire),
-                Err(e) => {
-                    self.disconnected(now);
-                    wire_error = Some(e);
-                }
+                Err(e) => wire_error = Some(e),
             }
         }
         if now.saturating_sub(submitted) > 2000 {
@@ -241,6 +271,7 @@ pub enum Command {
         at: u64,
     },
     Refresh,
+    SetLedEnabled(bool),
 }
 pub struct Control(pub SyncSender<Command>);
 
@@ -262,6 +293,9 @@ fn process_commands<D: Desktop>(
                 out.extend(engine.submit(snapshot, calls, clock(), at)?);
             }
             Ok(Command::Refresh) => engine.refresh(),
+            Ok(Command::SetLedEnabled(enabled)) => {
+                out.extend(engine.set_led_enabled(enabled, clock())?);
+            }
             Err(std::sync::mpsc::TryRecvError::Empty) => break,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 return Err("输出控制通道已关闭".into())
@@ -289,8 +323,17 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn run<D: Desktop>(desktop: D, rx: Receiver<Command>, log: impl Fn(&str)) {
+    run_with_led(desktop, rx, true, log);
+}
+
+pub fn run_with_led<D: Desktop>(
+    desktop: D,
+    rx: Receiver<Command>,
+    initial_led_enabled: bool,
+    log: impl Fn(&str),
+) {
     use super::transport::Link;
-    let mut engine = Engine::new(desktop, now_ms());
+    let mut engine = Engine::with_led_enabled(desktop, now_ms(), initial_led_enabled);
     let recorder = super::memory::Recorder::start()
         .map_err(|e| log(&format!("mosaico 内存记录未启用: {e}")))
         .ok();
@@ -607,5 +650,40 @@ mod tests {
         req["memory"] = memory_sample(120000);
         assert_eq!(e.message(req, 6500).unwrap()[0]["type"], "grant");
         assert_eq!(e.take_memory().unwrap().sample.uptime_ms, 120000);
+    }
+
+    #[test]
+    fn led_toggle_publishes_versioned_snapshot_without_forging_model_freshness() {
+        let mut e = Engine::with_led_enabled(Screen::default(), 0, false);
+        e.tick(2500).unwrap();
+        e.submit(snapshot("a"), vec![], 2500, 2500).unwrap();
+        let out = e
+            .message(
+                json!({"type":"hello","app":"red-green.mosaico","protocol":1,"assets":RESOURCE_VERSION,"boot":"boot1","board":"v1.2","display_ok":true,"audio_ok":true}),
+                2500,
+            )
+            .unwrap();
+        assert_eq!(out[1]["type"], "snapshot");
+        assert_eq!(out[1]["led_enabled"], false);
+        let v1 = out[1]["version"].as_u64().unwrap();
+
+        // 传入默认 led_enabled=true 的前端快照时，保持当前关闭态不变且不重发重复快照
+        let dup = e.submit(snapshot("a"), vec![], 2600, 2600).unwrap();
+        assert!(dup.is_empty());
+
+        // 切换开启：立即下发版本递增的快照
+        let toggled = e.set_led_enabled(true, 2700).unwrap();
+        assert_eq!(toggled.len(), 1);
+        assert_eq!(toggled[0]["type"], "snapshot");
+        assert_eq!(toggled[0]["version"], v1 + 1);
+        assert_eq!(toggled[0]["led_enabled"], true);
+
+        // 重复设同一值不产生冗余帧
+        assert!(e.set_led_enabled(true, 2750).unwrap().is_empty());
+
+        // 超过 3000 ms 无前端提交时，拨动开关不能伪造模型新鲜度阻止回退
+        let _ = e.set_led_enabled(false, 5700).unwrap();
+        e.tick(5700).unwrap();
+        assert!(!e.has_peer());
     }
 }

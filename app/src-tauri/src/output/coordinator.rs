@@ -45,6 +45,9 @@ impl Coordinator {
         self.model_at = Some(now);
         self.version = version;
     }
+    pub fn update_version(&mut self, version: u64) {
+        self.version = version;
+    }
     fn fresh(&self, now: u64) -> bool {
         self.model_at.is_some_and(|t| now.saturating_sub(t) <= 3000)
     }

@@ -68,6 +68,9 @@ static bool is_state(const char *s) {
          !strcmp(s, "your_turn") || !strcmp(s, "completed");
 }
 static bool valid_snapshot(const cJSON *s) {
+  const cJSON *led = cJSON_GetObjectItemCaseSensitive(s, "led_enabled");
+  if (led && !cJSON_IsBool(led))
+    return false;
   const cJSON *pets = cJSON_GetObjectItemCaseSensitive(s, "sessions"),
               *usage = cJSON_GetObjectItemCaseSensitive(s, "usage");
   if (!cJSON_IsArray(pets) || !cJSON_IsArray(usage) ||

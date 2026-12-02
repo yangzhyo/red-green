@@ -1,0 +1,169 @@
+<!doctype html>
+<!-- 一次性视觉与状态机原型：验证 ESP-Mosaico 多功能交互模块（0x16）6 颗 WS2812 灯语与 GL5506 调光。仅模拟数据。 -->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mosaico · 多功能交互模块 LED 灯语 Demo</title>
+  <link rel="stylesheet" href="interact-led.css">
+  <script src="../../ui/sprites.js" defer></script>
+  <script src="../../ui/skins.js" defer></script>
+  <script src="interact-led-engine.js" defer></script>
+  <script src="interact-led-ui.js" defer></script>
+</head>
+<body>
+  <header class="page-header">
+    <div>
+      <a href="metro.html">red-green <span>/ Mosaico · 多功能交互模块（0x16）</span></a>
+      <p class="subtitle">Issue #52 灯语原型 · 全局最高态势 + 状态变化瞬时脉冲 + GL5506 自动调光</p>
+    </div>
+    <div class="header-actions">
+      <button id="toggle-pause" type="button">暂停动画</button>
+      <a class="link-btn" href="metro.html">原 Metro Demo</a>
+    </div>
+  </header>
+
+  <main>
+    <section class="stage-column">
+      <div class="stage-toolbar">
+        <div class="seg" role="group" aria-label="扩展槽位">
+          <button type="button" data-slot="left" class="active">左槽 H2（正装）</button>
+          <button type="button" data-slot="right">右槽 H1（旋转 180°）</button>
+          <button type="button" data-slot="none">未插模块（降级）</button>
+        </div>
+        <div class="seg" role="group" aria-label="授权状态">
+          <button id="auth-on" type="button" class="active">已接管</button>
+          <button id="auth-off" type="button">未接管 / 断连</button>
+        </div>
+        <div class="seg" role="group" aria-label="Mac 菜单栏灯语开关">
+          <button id="led-on" type="button" class="active">灯语：开</button>
+          <button id="led-off" type="button">灯语：关</button>
+        </div>
+      </div>
+
+      <div id="desk" class="desk">
+        <div id="ambient-halo" class="ambient-halo"></div>
+        <div id="assembly" class="assembly slot-left">
+          <div id="interact-mod" class="interact-mod" aria-label="ESP-Mosaico 多功能交互模块">
+            <div class="mod-top-leds">
+              <div class="led-dot" data-led="0"><span>0</span></div>
+              <div class="led-dot" data-led="1"><span>1</span></div>
+              <div class="led-dot" data-led="2"><span>2</span></div>
+              <div class="led-dot" data-led="3"><span>3</span></div>
+            </div>
+            <div class="mod-sensors">
+              <div class="sensor-chip active-sensor" title="GL5506 光敏电阻（本期启用）">
+                <span class="sensor-dot ldr"></span>
+                <small>GL5506</small>
+                <b id="mod-ldr-val">55%</b>
+              </div>
+              <div class="sensor-chip muted-sensor" title="AS312 人体红外（留待后续）">
+                <span class="sensor-dot pir"></span>
+                <small>AS312</small>
+              </div>
+              <div class="sensor-chip muted-sensor" title="IR LED / AO3400A（留待后续）">
+                <span class="sensor-dot ir"></span>
+                <small>IR</small>
+              </div>
+            </div>
+            <div class="mod-keys">
+              <div class="key-pad">
+                <div class="led-dot key-led" data-led="4"><span>4</span></div>
+                <small>KEY_L</small>
+              </div>
+              <div class="key-pad">
+                <div class="led-dot key-led" data-led="5"><span>5</span></div>
+                <small>KEY_R</small>
+              </div>
+            </div>
+            <div class="mod-footer">0x16 · AT24C02</div>
+          </div>
+
+          <div id="coreboard" class="coreboard" title="点击屏幕模拟触摸唤醒（30 秒）">
+            <div id="mini-screen" class="mini-screen">
+              <div class="mini-top">
+                <span>red-green</span>
+                <span id="mini-count">5 个会话</span>
+              </div>
+              <div id="mini-body" class="mini-body">
+                <div class="mini-hero">
+                  <div id="mini-bubble" class="mini-bubble">!</div>
+                  <canvas id="pet-canvas" width="96" height="96"></canvas>
+                  <div id="mini-hero-name" class="mini-hero-name">red-green</div>
+                  <div id="mini-hero-state" class="mini-hero-state">运行中</div>
+                </div>
+                <div id="mini-rows" class="mini-rows"></div>
+              </div>
+              <div id="mini-wait" class="mini-wait" hidden>等待电脑连接</div>
+              <div id="mini-off" class="mini-off" hidden>
+                <span>屏幕已熄灭（全空闲 30s）</span>
+                <small>点此模拟触摸亮屏</small>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <section class="telemetry" aria-label="灯语与硬件遥测">
+        <div class="stat-grid">
+          <div class="stat"><small>全局最高态势</small><strong id="t-global">运行中</strong></div>
+          <div class="stat"><small>瞬时脉冲</small><strong id="t-pulse">无</strong></div>
+          <div class="stat"><small>屏幕 / 熄屏倒计时</small><strong id="t-screen">亮屏 · 活动</strong></div>
+          <div class="stat"><small>安全亮度 / 估算电流</small><strong id="t-scale">30/255 · ~22 mA</strong></div>
+        </div>
+        <canvas id="wave-canvas" width="640" height="84" aria-label="6 颗 LED 实时波形"></canvas>
+      </section>
+    </section>
+
+    <aside class="controls" aria-label="交互模拟面板">
+      <section class="panel">
+        <h2>快捷场景</h2>
+        <div class="preset-grid">
+          <button type="button" data-preset="running">全部运行中</button>
+          <button type="button" data-preset="awaiting">出现待确认</button>
+          <button type="button" data-preset="low-pulse">待确认 + 另一宠完成</button>
+          <button type="button" data-preset="aborted">异常中止</button>
+          <button type="button" data-preset="your_turn">轮到你</button>
+          <button type="button" data-preset="completed">全部已完成</button>
+          <button type="button" data-preset="all-idle">全部空闲（开始 30s）</button>
+          <button type="button" data-preset="empty">暂无会话</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>各个宠物状态（点选即时触发脉冲）</h2>
+          <button id="add-session" type="button" class="mini-btn">+ 加宠</button>
+        </div>
+        <div id="pet-list" class="pet-list"></div>
+      </section>
+
+      <section class="panel">
+        <h2>GL5506 环境光 & 熄屏控制</h2>
+        <label class="slider-row">
+          <span>环境光强度 <b id="ldr-label">55%</b></span>
+          <input id="ldr-slider" type="range" min="0" max="100" value="55">
+        </label>
+        <label class="check-row">
+          <input id="adc-fail" type="checkbox"> 模拟 ADC 异常（降级固定亮度 24/255）
+        </label>
+        <div class="btn-row">
+          <button id="fast-idle" type="button">快进全空闲至 28s</button>
+          <button id="touch-wake" type="button">触摸亮屏（+30s）</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>防误触发脉冲检查（以下均不应发脉冲）</h2>
+        <div class="btn-row">
+          <button id="noop-dup" type="button">重复快照</button>
+          <button id="noop-usage" type="button">仅用量更新</button>
+          <button id="noop-hero" type="button">主角轮播</button>
+          <button id="noop-rebind" type="button">重连首帧同步</button>
+        </div>
+        <p id="event-log" class="event-log">就绪：点击任意宠物的状态按钮观察瞬时脉冲与常驻灯语。</p>
+      </section>
+    </aside>
+  </main>
+</body>
+</html>

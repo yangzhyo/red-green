@@ -1,14 +1,23 @@
-use red_green::reader::{live::LiveSource, Reader};
+use red_green::{
+    output::{
+        runtime::{Command as OutputCommand, Control},
+        settings::{self, MosaicoSettings},
+    },
+    reader::{live::LiveSource, Reader},
+};
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr},
     process::Command,
-    sync::{LazyLock, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex,
+    },
 };
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
-    App, Listener,
+    App, Listener, Manager,
 };
 
 pub(super) type Acknowledged = HashMap<String, serde_json::Value>;
@@ -87,7 +96,36 @@ fn wifi_address() -> Result<SocketAddr, String> {
     Ok(SocketAddr::from((ip, 8769)))
 }
 
-pub fn install(app: &App) -> tauri::Result<()> {
+fn led_menu_label(enabled: bool) -> &'static str {
+    if enabled {
+        "Mosaico LED 灯语：已开启"
+    } else {
+        "Mosaico LED 灯语：已关闭"
+    }
+}
+
+fn toggle_mosaico_led(
+    app_handle: &tauri::AppHandle,
+    led_state: &Arc<AtomicBool>,
+    led_toggle: &CheckMenuItem<tauri::Wry>,
+) {
+    let next = !led_state.load(Ordering::SeqCst);
+    led_state.store(next, Ordering::SeqCst);
+    let _ = led_toggle.set_checked(next);
+    let _ = led_toggle.set_text(led_menu_label(next));
+    if let Err(error) = settings::save(&MosaicoSettings { led_enabled: next }) {
+        super::dbg_log(&format!("mosaico 灯语设置保存失败：{error}"));
+    }
+    let sender = app_handle.state::<Control>().0.clone();
+    if sender.try_send(OutputCommand::SetLedEnabled(next)).is_err() {
+        let latest = Arc::clone(led_state);
+        std::thread::spawn(move || {
+            let _ = sender.send(OutputCommand::SetLedEnabled(latest.load(Ordering::SeqCst)));
+        });
+    }
+}
+
+pub fn install(app: &App, initial_led_enabled: bool) -> tauri::Result<()> {
     let item =
         |id: &str, label: &str, enabled| MenuItem::with_id(app, id, label, enabled, None::<&str>);
     let brand = item("app-name", "red-green", false)?;
@@ -95,6 +133,15 @@ pub fn install(app: &App) -> tauri::Result<()> {
         "app-sessions",
         &session_summary(&super::read_snapshot()),
         false,
+    )?;
+    let led_divider = PredefinedMenuItem::separator(app)?;
+    let led_toggle = CheckMenuItem::with_id(
+        app,
+        "mosaico-led-toggle",
+        led_menu_label(initial_led_enabled),
+        true,
+        initial_led_enabled,
+        None::<&str>,
     )?;
     let divider = PredefinedMenuItem::separator(app)?;
     let notice = item(
@@ -112,7 +159,17 @@ pub fn install(app: &App) -> tauri::Result<()> {
     let menu = Menu::with_items(
         app,
         &[
-            &brand, &summary, &divider, &notice, &toggle, &address, &code, &replies, &revoke,
+            &brand,
+            &summary,
+            &led_divider,
+            &led_toggle,
+            &divider,
+            &notice,
+            &toggle,
+            &address,
+            &code,
+            &replies,
+            &revoke,
         ],
     )?;
     app.listen("sessions-changed", move |event| {
@@ -124,12 +181,17 @@ pub fn install(app: &App) -> tauri::Result<()> {
         }
     });
     let service = Mutex::new(None::<Reader>);
+    let led_state = Arc::new(AtomicBool::new(initial_led_enabled));
     TrayIconBuilder::with_id("red-green")
         .icon(tauri::include_image!("icons/app-menu-template.png"))
         .icon_as_template(true)
         .tooltip("red-green · 会话桌面宠物")
         .menu(&menu)
-        .on_menu_event(move |_, event| {
+        .on_menu_event(move |app_handle, event| {
+            if event.id.as_ref() == "mosaico-led-toggle" {
+                toggle_mosaico_led(app_handle, &led_state, &led_toggle);
+                return;
+            }
             let mut active = service.lock().unwrap();
             match event.id.as_ref() {
                 "reader-toggle" => {
