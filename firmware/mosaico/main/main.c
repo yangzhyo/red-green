@@ -237,6 +237,17 @@ static void serial_task(void *context) {
           unbind();
         last_request = now;
       }
+      rg_ui_action act;
+      if (showing && device.generation[0] && rg_ui_pop_action(&act)) {
+        cJSON *j = message("action");
+        cJSON_AddStringToObject(j, "session", act.session);
+        cJSON_AddStringToObject(j, "confirm_id", act.confirm_id);
+        cJSON_AddStringToObject(j, "decision", act.decision);
+        if (act.option_index >= 0)
+          cJSON_AddNumberToObject(j, "option_index", act.option_index);
+        if (!send_json(j))
+          unbind();
+      }
     }
     xSemaphoreGive(lock);
     vTaskDelay(pdMS_TO_TICKS(20));

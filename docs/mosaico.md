@@ -238,3 +238,16 @@ python3 scripts/mosaico-simulator.py --serve
 - **Mac 菜单栏灯语开关**：顶部托盘菜单提供「Mosaico LED 灯语」勾选开关，默认开启，写入 `~/Library/Application Support/red-green/mosaico-settings.json`（权限 `0600`，缺失/损坏回退开启）；通过 `snapshot` 顶层可选布尔字段 `led_enabled`（缺省 `true`，协议 v1 与 `RG_RESOURCES` 不变）实时下发。关闭期间静默跟踪会话基线、不影响显示/叫声/授权，重新开启静默恢复当前态势不补发旧脉冲。
 - **固件实现与容量**：纯 C 逻辑层 `led_pattern.{h,c}` 纳入 `sh firmware/mosaico/tests/run.sh`（ASan/UBSan），硬件适配层 `interact_hw.{h,c}` 直接基于 `bsp/subboard.h` + 原生 `esp_driver_rmt` / `esp_adc` 运行在独立低优先级任务 `rg_interact`，不引入额外托管组件、不阻塞 LVGL/USB 锁与 2 秒看门狗。浏览器交互模拟器保存在 `app/prototypes/mosaico/interact-led.html`。
 - **2026-12-02 真机刷写与验收**：在 CoreBoard V1.2.1（MAC `1c2904d083b4`，板型 eFuse `0x0102`）挂接多功能交互模块实测验收，已合入 [主分支 PR #53](https://github.com/yangzhyo/red-green/pull/53)（提交 `69e1365`）。写前完整备份原 `8e1339b` 应用与前方保护区至本机 `mosaico-backups/20261202-153423-before-interact-led/`；最终刷入顶部 4 颗护眼版 `main_app`（**7,316,400 / 7,340,032 字节**，较基线增 4,336 字节，尚余 23,632 字节，SHA256 `a0a4f07073a746c79d57322c1fd13f5f75db301990a72296b9718838389d2465`，记录存于 `mosaico-backups/20261202-170542-interact-led-4top-soft/`），写后单会话三段 MD5 校验通过（`main_app` 一致，前方保护区 `a33c5372…3ecd2f123` 与后方资源区 `9dc89446…4f1e2381` 未变）。同步更新本机常驻 `red-green.app` 后，用户现场确认：顶部 4 颗灯语显示与色相节奏正常、按键下方 2 颗保持全灭预留、`3..8 / 255` 亮度柔和、顶部菜单栏「Mosaico LED 灯语」开关实时熄灭/恢复正常，首条内存样本内部 RAM 剩余 `219,155 B` 与旧版基本持平。
+
+## 待确认详情卡片与设备端交互（#54）
+
+当任一会话进入「待确认」且携带 `confirm` 负载时，ESP-Mosaico 自动切入全屏待确认卡片（保留右上「总览」入口与底栏点回入口，离开待确认后自动恢复 Metro 界面）：
+
+- **触摸屏交互**：顶部安全区显示项目名、来源与 `1/N` 切换（支持 `<`/`>` 与左右滑动切卡）；中间带玫红边框的滚动卡片展示具体待确认命令/路径/提问内容（超出设备字集的字符按字形表安全替换为 `?`，绝不因命令含生僻字或 emoji 触发设备回退）；底部按卡片类型呈现左「拒绝」/ 右「允许」+「终端」快捷按钮、选项列表或全宽「在电脑打开终端」按钮。
+- **多功能交互模块（`0x16`）边界**：
+  - 实机联调确认原版裸板 `TOUCH & KEY` 黑金电容焊盘（内嵌空置 MX 热插拔轴座）在灵敏度与隔空悬停防误触之间体验不如实体微动按键，因此本版仅启用屏幕触控交互，保持模块顶部 `LED0–LED3` 全局态势灯语不变、按键下方 `LED4–LED5` 固定熄灭预留；待加装 MX 机械轴后再启用物理按键交互（见 [Issue #56](https://github.com/yangzhyo/red-green/issues/56)）。
+  - 同步按实机方向校准了扩展槽灯珠映射：底部扩展槽（`SLOT_RIGHT` / `0x51`，丝印正向）左→右为 `LED0..LED3`，顶部扩展槽（`SLOT_LEFT` / `0x50`，倒置 180°）为 `LED3..LED0`。
+- **固件容量优化**：`sdkconfig.defaults` 关闭未使用的 LVGL 内置 Montserrat 20/28 字体并启用 `CONFIG_COMPILER_OPTIMIZATION_SIZE=y`，完整包含待确认卡片后的 `red_green_mosaico.bin` 为 **7,123,184 / 7,340,032 字节**（尚余 **216,848 字节 / 211.8 KiB**）。
+- **2026-12-03 真机刷写与验收**：在 CoreBoard V1.2.1（MAC `1c2904d083b4`，板型 eFuse `0x0102`，16 MiB Flash）挂载多功能交互模块（底槽 `SLOT_RIGHT` / `0x51`）实测验收：
+  - 仅写入 `main_app`（`0x210000`，**7,123,184 B**，MD5 `e5a08098e53ce357f36c981b2da99fac`，SHA256 `9c24045d7fca415b259c80089dcacf07082d86277aca8ff785f85fa27b01433d`），写后单会话三段 MD5 校验通过（`main_app` 一致，前方保护区 `bc3b78223362c68bc041ea7afb784a24` 与后方资源区 `9dc8944619b0603d9ad398f94f1e2381` 未变），镜像与清单留存于本机 `mosaico-backups/20261203-1645-confirm-touchscreen-only/`。
+  - 同步更新本机 `~/Applications/red-green.app` 并执行 `./install.sh` 注册 Claude `PermissionRequest` 钩子后，实机完成待确认卡片自动切入、正文滑动、「总览」/底栏切换及屏幕点按回传（经 `.confirm.sock` 返回标准 `PermissionRequest` `allow`/`deny` 决策）；顶部 `LED0–LED3` 保持全局灯语、`LED4–LED5` 熄灭且黑金焊盘无误触发；新启动内存样本 `internal.free = 221,271 B`、`psram.free = 2,845,836 B`，与 PR #53 基线持平。

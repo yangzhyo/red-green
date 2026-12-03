@@ -34,6 +34,13 @@ pub struct Call {
     pub sid: String,
     pub name: String,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceAction {
+    pub sid: String,
+    pub confirm_id: String,
+    pub decision: String,
+    pub option_index: Option<usize>,
+}
 impl OutputSnapshot {
     pub fn wire(&self, generation: &str, version: u64) -> Result<Value, String> {
         if self.pets.len() > 32 || self.device_usage.len() > 32 {
@@ -86,7 +93,13 @@ impl OutputSnapshot {
             } else {
                 project
             };
-            sessions.push(json!({"id":id,"slot":p.slot,"name":name,"source":source,"skin":skin,"state":state}));
+            let mut entry = json!({"id":id,"slot":p.slot,"name":name,"source":source,"skin":skin,"state":state});
+            if state == "awaiting" {
+                if let Some(confirm) = project_confirm(&p.model) {
+                    entry["confirm"] = confirm;
+                }
+            }
+            sessions.push(entry);
         }
         let mut usage = vec![];
         for g in &self.device_usage {
@@ -123,6 +136,135 @@ fn bounded(v: &Value, key: &str, max: usize) -> Result<String, String> {
         return Err(format!("设备字段 {key} 超长或含控制字符"));
     }
     Ok(text.into())
+}
+fn sanitize_text(raw: &str, max_bytes: usize, allow_newline: bool) -> String {
+    let mut out = String::new();
+    let mut prev_space = false;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        let mapped = if ch == '\r' {
+            continue;
+        } else if ch == '\n' {
+            if allow_newline {
+                '\n'
+            } else {
+                ' '
+            }
+        } else if ch == '\t' {
+            ' '
+        } else if ch.is_control() {
+            continue;
+        } else {
+            ch
+        };
+        if mapped == ' ' && !allow_newline {
+            if prev_space || out.is_empty() {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if out.len() + mapped.len_utf8() > max_bytes {
+            truncated = true;
+            break;
+        }
+        out.push(mapped);
+    }
+    let trimmed = out.trim();
+    if truncated {
+        let mut s = trimmed.to_owned();
+        while s.len() + 3 > max_bytes && !s.is_empty() {
+            s.pop();
+        }
+        s.push_str("...");
+        s
+    } else {
+        trimmed.to_owned()
+    }
+}
+pub fn normalize_confirm_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_' || *ch == ':')
+        .take(64)
+        .collect()
+}
+fn project_confirm(model: &Value) -> Option<Value> {
+    let c = model.get("confirm")?.as_object()?;
+    let raw_id = c.get("id").and_then(Value::as_str).unwrap_or("");
+    let id = normalize_confirm_id(raw_id);
+    if id.is_empty() {
+        return None;
+    }
+    let kind = match c.get("kind").and_then(Value::as_str) {
+        Some("binary") => "binary",
+        Some("choice") => "choice",
+        _ => "focus",
+    };
+    let title = sanitize_text(
+        c.get("title").and_then(Value::as_str).unwrap_or("待确认"),
+        96,
+        false,
+    );
+    let title = if title.is_empty() {
+        "待确认".to_owned()
+    } else {
+        title
+    };
+    let body = sanitize_text(
+        c.get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("请查看终端确认详情"),
+        480,
+        true,
+    );
+    let body = if body.is_empty() {
+        "请查看终端确认详情".to_owned()
+    } else {
+        body
+    };
+    let can_focus = c
+        .get("can_focus")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| !model["tty"].as_str().unwrap_or("").is_empty());
+    let mut out = json!({
+        "id": id,
+        "kind": kind,
+        "title": title,
+        "body": body,
+        "can_focus": can_focus,
+    });
+    if kind == "binary" {
+        let allow = sanitize_text(
+            c.get("allow_label").and_then(Value::as_str).unwrap_or("允许"),
+            32,
+            false,
+        );
+        let deny = sanitize_text(
+            c.get("deny_label").and_then(Value::as_str).unwrap_or("拒绝"),
+            32,
+            false,
+        );
+        out["allow_label"] = json!(if allow.is_empty() { "允许" } else { &allow });
+        out["deny_label"] = json!(if deny.is_empty() { "拒绝" } else { &deny });
+    } else if kind == "choice" {
+        let options: Vec<String> = c
+            .get("options")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|s| sanitize_text(s, 64, false))
+            .filter(|s| !s.is_empty())
+            .take(4)
+            .collect();
+        if options.is_empty() {
+            out["kind"] = json!("focus");
+        } else {
+            out["options"] = json!(options);
+        }
+    }
+    Some(out)
 }
 #[cfg(test)]
 mod tests {
@@ -213,5 +355,34 @@ mod tests {
         let mut off = snapshot();
         off.led_enabled = false;
         assert_eq!(off.wire("g", 2).unwrap()["led_enabled"], false);
+    }
+
+    #[test]
+    fn wire_projects_sanitized_confirm_only_when_awaiting() {
+        let mut s = snapshot();
+        s.pets[0].model["confirm"] = json!({
+            "id": "c1-abc",
+            "kind": "binary",
+            "title": "Bash\x07\t权限",
+            "body": format!("cmd: {}\x1b[31m\nnext", "a".repeat(600)),
+            "allow_label": "允许",
+            "deny_label": "拒绝",
+            "can_focus": true
+        });
+        let w = s.wire("g", 1).unwrap();
+        let c = &w["sessions"][0]["confirm"];
+        assert_eq!(c["id"], "c1-abc");
+        assert_eq!(c["kind"], "binary");
+        assert_eq!(c["title"], "Bash 权限");
+        assert!(c["body"].as_str().unwrap().len() <= 480);
+        assert!(c["body"].as_str().unwrap().ends_with("..."));
+        assert!(!c["body"].as_str().unwrap().contains('\x1b'));
+        assert_eq!(c["allow_label"], "允许");
+        assert_eq!(c["deny_label"], "拒绝");
+
+        // 离开 awaiting 后 confirm 不得再下发到设备
+        s.pets[0].model["state"] = json!("running");
+        let w2 = s.wire("g", 2).unwrap();
+        assert!(w2["sessions"][0].get("confirm").is_none());
     }
 }

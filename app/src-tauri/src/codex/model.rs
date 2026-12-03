@@ -121,6 +121,193 @@ pub(crate) fn thread_title(thread: &Value) -> String {
 }
 
 pub fn session(thread: &Value, turn: Option<&Value>, tty: &str, project: &str) -> Value {
+    session_with_items(thread, turn, None, tty, project)
+}
+
+fn summarize_codex_confirm(
+    thread: &Value,
+    turn: &Value,
+    extra_items: Option<&[Value]>,
+    tty: &str,
+) -> Value {
+    let flags: Vec<&str> = thread["status"]["activeFlags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let is_user_input = flags.iter().any(|f| *f == "waitingOnUserInput");
+    let turn_id = turn["id"].as_str().unwrap_or("new");
+    let items_slice = extra_items
+        .filter(|a| !a.is_empty())
+        .or_else(|| turn["items"].as_array().map(Vec::as_slice))
+        .unwrap_or(&[]);
+
+    // 优先定位正在进行中的审批/提问条目（commandExecution / fileChange / mcpToolCall / dynamicToolCall / agentMessage.questions）。
+    let target = items_slice
+        .iter()
+        .rev()
+        .find(|i| {
+            matches!(
+                i["type"].as_str(),
+                Some("commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall")
+            ) && i["status"].as_str() == Some("inProgress")
+        })
+        .or_else(|| {
+            items_slice.iter().rev().find(|i| {
+                i["type"] == "agentMessage"
+                    && i["questions"].as_array().is_some_and(|q| !q.is_empty())
+            })
+        })
+        .or_else(|| {
+            items_slice.iter().rev().find(|i| {
+                matches!(
+                    i["type"].as_str(),
+                    Some("commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall")
+                )
+            })
+        });
+
+    let (item_id, title, body) = match target.and_then(|i| i["type"].as_str().map(|t| (t, i))) {
+        Some(("commandExecution", item)) => {
+            let cmd = item["command"].as_str().unwrap_or("").trim();
+            let cwd = item["cwd"].as_str().unwrap_or("").trim();
+            let body = if !cmd.is_empty() && !cwd.is_empty() {
+                format!("{cmd}\n目录：{cwd}")
+            } else if !cmd.is_empty() {
+                cmd.to_owned()
+            } else {
+                "等待确认执行命令".to_owned()
+            };
+            (
+                item["id"].as_str().unwrap_or("cmd"),
+                "执行命令".to_owned(),
+                body,
+            )
+        }
+        Some(("fileChange", item)) => {
+            let paths: Vec<&str> = item["changes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["path"].as_str())
+                .take(5)
+                .collect();
+            let body = if paths.is_empty() {
+                "等待确认修改文件".to_owned()
+            } else {
+                paths.join("\n")
+            };
+            (
+                item["id"].as_str().unwrap_or("patch"),
+                "修改文件".to_owned(),
+                body,
+            )
+        }
+        Some(("mcpToolCall", item)) => {
+            let server = item["server"].as_str().unwrap_or("MCP");
+            let tool = item["tool"].as_str().unwrap_or("工具");
+            let args = if item["arguments"].is_null() {
+                String::new()
+            } else {
+                item["arguments"].to_string()
+            };
+            let body = if args.is_empty() {
+                format!("{server}.{tool}")
+            } else {
+                format!("{server}.{tool}\n{args}")
+            };
+            (
+                item["id"].as_str().unwrap_or("mcp"),
+                format!("工具调用 · {tool}"),
+                body,
+            )
+        }
+        Some(("dynamicToolCall", item)) => {
+            let tool = item["tool"].as_str().unwrap_or("工具");
+            let args = if item["arguments"].is_null() {
+                String::new()
+            } else {
+                item["arguments"].to_string()
+            };
+            let body = if args.is_empty() {
+                tool.to_owned()
+            } else {
+                format!("{tool}\n{args}")
+            };
+            (
+                item["id"].as_str().unwrap_or("tool"),
+                format!("工具调用 · {tool}"),
+                body,
+            )
+        }
+        Some(("agentMessage", item)) => {
+            let qs: Vec<String> = item["questions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|q| {
+                    let prompt = q["question"].as_str().or_else(|| q["prompt"].as_str())?;
+                    let opts: Vec<&str> = q["options"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|o| o["label"].as_str().or_else(|| o.as_str()))
+                        .take(4)
+                        .collect();
+                    if opts.is_empty() {
+                        Some(prompt.to_owned())
+                    } else {
+                        Some(format!("{prompt}\n{}", opts.join(" / ")))
+                    }
+                })
+                .collect();
+            let body = if qs.is_empty() {
+                item["text"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("等待用户输入")
+                    .to_owned()
+            } else {
+                qs.join("\n")
+            };
+            (
+                item["id"].as_str().unwrap_or("ask"),
+                "需要回答问题".to_owned(),
+                body,
+            )
+        }
+        _ => (
+            "wait",
+            if is_user_input {
+                "需要回答问题".to_owned()
+            } else {
+                "权限审批".to_owned()
+            },
+            if is_user_input {
+                "Codex 正在等待你的输入，请切回终端查看".to_owned()
+            } else {
+                "Codex 正在等待你的审批，请切回终端查看".to_owned()
+            },
+        ),
+    };
+
+    json!({
+        "id": format!("codex-{turn_id}-{item_id}"),
+        "kind": "focus",
+        "title": title,
+        "body": body,
+        "can_focus": !tty.is_empty(),
+    })
+}
+
+pub fn session_with_items(
+    thread: &Value,
+    turn: Option<&Value>,
+    extra_items: Option<&[Value]>,
+    tty: &str,
+    project: &str,
+) -> Value {
     let Some(id) = thread["id"].as_str().filter(|id| is_thread_id(id)) else {
         return Value::Null;
     };
@@ -181,10 +368,14 @@ pub fn session(thread: &Value, turn: Option<&Value>, tty: &str, project: &str) -
     } else {
         detail.chars().take(300).collect()
     };
-    json!({"session_id":format!("codex-{id}"), "source":"codex", "state":state,
+    let mut out = json!({"session_id":format!("codex-{id}"), "source":"codex", "state":state,
         "cwd":thread["cwd"], "project":project, "title":thread_title(thread), "tty":tty, "detail":detail,
         "since":format!("{}:{state}:{}",turn["id"].as_str().unwrap_or("new"),turn["completedAt"]),
-        "event":"app-server","reader_has_turn":reader_has_turn})
+        "event":"app-server","reader_has_turn":reader_has_turn});
+    if state == "awaiting" {
+        out["confirm"] = summarize_codex_confirm(thread, turn, extra_items, tty);
+    }
+    out
 }
 
 pub fn usage(raw: &Value, now: u64) -> Value {
@@ -417,5 +608,47 @@ mod tests {
         let data = usage(&raw, 1000);
         assert!(data["groups"][0]["windows"][0]["used_percentage"].is_null());
         assert_eq!(data["groups"][0]["windows"][1]["key"], "secondary");
+    }
+
+    #[test]
+    fn awaiting_session_summarizes_in_progress_command_and_file_change() {
+        let thread = json!({
+            "id": ID,
+            "cwd": "/tmp/repo",
+            "status": {"type": "active", "activeFlags": ["waitingOnApproval"]}
+        });
+        let turn = json!({"id": "turn-1", "status": "inProgress", "items": []});
+        let items = vec![json!({
+            "id": "item-cmd-1",
+            "type": "commandExecution",
+            "status": "inProgress",
+            "command": "rm -rf target/tmp",
+            "cwd": "/tmp/repo"
+        })];
+        let s = session_with_items(&thread, Some(&turn), Some(&items), "/dev/ttys009", "repo");
+        assert_eq!(s["state"], "awaiting");
+        assert_eq!(s["confirm"]["kind"], "focus");
+        assert_eq!(s["confirm"]["title"], "执行命令");
+        assert!(s["confirm"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("rm -rf target/tmp"));
+        assert_eq!(s["confirm"]["can_focus"], true);
+
+        let patch_items = vec![json!({
+            "id": "item-patch-1",
+            "type": "fileChange",
+            "status": "inProgress",
+            "changes": [{"path": "src/main.rs"}, {"path": "Cargo.toml"}]
+        })];
+        let s2 = session_with_items(
+            &thread,
+            Some(&turn),
+            Some(&patch_items),
+            "/dev/ttys009",
+            "repo",
+        );
+        assert_eq!(s2["confirm"]["title"], "修改文件");
+        assert_eq!(s2["confirm"]["body"], "src/main.rs\nCargo.toml");
     }
 }

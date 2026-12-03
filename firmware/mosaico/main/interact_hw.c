@@ -39,11 +39,12 @@ static const char *TAG = "rg_interact";
 #define INTERACT_ADC_ATTEN ADC_ATTEN_DB_12
 #endif
 
-// 物理串联前 4 颗（0..3）为顶部灯带，后 2 颗（4..5）位于按键下方、固定置灭预留给未来按键交互。
-// 右槽物理旋转 180 度，因此顶部 4 颗逻辑顺序倒置。
+// 实机核对：底部扩展槽（SLOT_RIGHT / 0x51）正放，顶部左→右为 LED0..LED3；
+// 顶部扩展槽（SLOT_LEFT / 0x50）倒置 180°，物理顺序倒置。
+// 按键下方 LED4/LED5 固定置灭，待后续加装 MX 机械按键再启用（见 #56）。
 static const uint8_t k_slot_led_map[BSP_SUBBOARD_SLOT_COUNT][RG_LED_COUNT] = {
-    {0, 1, 2, 3},
     {3, 2, 1, 0},
+    {0, 1, 2, 3},
 };
 
 static StaticSemaphore_t s_lock_storage;

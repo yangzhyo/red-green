@@ -5,9 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import {
   extractLastAssistantText,
+  extractLastPendingTool,
   handleEvent,
   isCliTranscriptPath,
   isQuestion,
+  nextSessionState,
   normalizeQuota,
   opaqueAccountId,
   resolveTranscriptPath,
@@ -335,4 +337,50 @@ test("mergeAntigravitySettings 幂等合并、备份、保留自定义 statusLin
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("extractLastPendingTool and awaiting transitions attach confirm details", () => {
+  const transcript = [
+    JSON.stringify({ type: "USER_INPUT", content: "run build" }),
+    JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "run_command", args: { CommandLine: "gh pr create", toolSummary: "Create PR" } },
+      ],
+    }),
+  ].join("\n");
+
+  const tool = extractLastPendingTool(transcript);
+  assert.equal(tool.title, "执行命令");
+  assert.match(tool.body, /gh pr create/);
+
+  const s1 = nextSessionState({
+    kind: "statusline",
+    payload: { conversation_id: "c1", agent_state: "tool_use", tool_confirmation_pending: true },
+    prev: null,
+    transcriptText: transcript,
+    nowIso: "2026-12-03T12:00:00Z",
+  });
+  assert.equal(s1.state, "awaiting");
+  assert.equal(s1.confirm.kind, "focus");
+  assert.equal(s1.confirm.title, "执行命令");
+  assert.match(s1.confirm.body, /gh pr create/);
+
+  const s2 = nextSessionState({
+    kind: "pretool",
+    payload: {
+      conversationId: "c1",
+      toolCall: {
+        name: "ask_question",
+        args: { questions: [{ question: "用哪个方案？", options: ["方案 A", "方案 B"] }] },
+      },
+    },
+    prev: null,
+    transcriptText: "",
+    nowIso: "2026-12-03T12:01:00Z",
+  });
+  assert.equal(s2.state, "awaiting");
+  assert.equal(s2.confirm.title, "选择确认");
+  assert.match(s2.confirm.body, /用哪个方案/);
+  assert.match(s2.confirm.body, /1\. 方案 A/);
 });

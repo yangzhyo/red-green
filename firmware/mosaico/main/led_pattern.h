@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// 灯语仅使用模块顶部 4 颗 WS2812（LED0..3）；按键下方 2 颗（LED4..5）预留给未来按键交互。
+// 顶部 4 颗（LED0..3）表达全局态势；按键下方 2 颗（LED4..5）固定熄灭，预留给后续机械按键交互（#56）。
 #define RG_LED_COUNT 4U
 #define RG_LED_HW_COUNT 6U
 #define RG_LED_MAX_SESSIONS 32U

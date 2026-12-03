@@ -1,6 +1,5 @@
 use super::coordinator::{Coordinator, Decision, Mode};
-use super::model::opaque_id;
-use super::model::{Call, OutputSnapshot};
+use super::model::{normalize_confirm_id, opaque_id, Call, DeviceAction, OutputSnapshot};
 use serde_json::json;
 use serde_json::Value;
 use std::sync::{
@@ -28,6 +27,7 @@ pub struct Engine<D: Desktop> {
     memory: Option<super::memory::MemoryObservation>,
     memory_uptime: Option<u64>,
     led_enabled: bool,
+    actions: Vec<DeviceAction>,
 }
 impl<D: Desktop> Engine<D> {
     pub fn new(desktop: D, now: u64) -> Self {
@@ -49,7 +49,11 @@ impl<D: Desktop> Engine<D> {
             memory: None,
             memory_uptime: None,
             led_enabled,
+            actions: Vec::new(),
         }
+    }
+    pub fn take_actions(&mut self) -> Vec<DeviceAction> {
+        std::mem::take(&mut self.actions)
     }
     pub fn take_memory(&mut self) -> Option<super::memory::MemoryObservation> {
         self.memory.take()
@@ -237,6 +241,49 @@ impl<D: Desktop> Engine<D> {
                 Ok(vec![])
             }
             Some("applied") => Ok(vec![]),
+            Some("action") => {
+                if !self.has_peer()
+                    || self.mode() != Mode::Device
+                    || message["generation"] != self.generation
+                    || message["boot"].as_str() != self.boot.as_deref()
+                {
+                    return Ok(vec![]);
+                }
+                let Some(session_opaque) = message["session"].as_str() else {
+                    return Ok(vec![]);
+                };
+                let Some(confirm_id) = message["confirm_id"].as_str().filter(|s| !s.is_empty())
+                else {
+                    return Ok(vec![]);
+                };
+                let Some(decision) = message["decision"]
+                    .as_str()
+                    .filter(|d| ["allow", "deny", "focus", "select"].contains(d))
+                else {
+                    return Ok(vec![]);
+                };
+                let option_index = message["option_index"].as_u64().map(|v| v as usize);
+                // 仅在目标会话仍处于 awaiting 且 confirm_id 精确匹配时才受理，防过期/误投递。
+                if let Some(pet) = self
+                    .snapshot
+                    .pets
+                    .iter()
+                    .find(|p| opaque_id(&p.sid) == session_opaque)
+                {
+                    let live_state = pet.model["state"].as_str().unwrap_or("");
+                    let live_id =
+                        normalize_confirm_id(pet.model["confirm"]["id"].as_str().unwrap_or(""));
+                    if live_state == "awaiting" && !live_id.is_empty() && live_id == confirm_id {
+                        self.actions.push(DeviceAction {
+                            sid: pet.sid.clone(),
+                            confirm_id: confirm_id.to_owned(),
+                            decision: decision.to_owned(),
+                            option_index,
+                        });
+                    }
+                }
+                Ok(vec![])
+            }
             _ => Err("未知设备消息".into()),
         }
     }
@@ -332,6 +379,17 @@ pub fn run_with_led<D: Desktop>(
     initial_led_enabled: bool,
     log: impl Fn(&str),
 ) {
+    run_with_hooks(desktop, rx, initial_led_enabled, |_| {}, |_| {}, log);
+}
+
+pub fn run_with_hooks<D: Desktop>(
+    desktop: D,
+    rx: Receiver<Command>,
+    initial_led_enabled: bool,
+    on_device_active: impl Fn(bool),
+    on_action: impl Fn(DeviceAction),
+    log: impl Fn(&str),
+) {
     use super::transport::Link;
     let mut engine = Engine::with_led_enabled(desktop, now_ms(), initial_led_enabled);
     let recorder = super::memory::Recorder::start()
@@ -342,6 +400,7 @@ pub fn run_with_led<D: Desktop>(
     let mut opened = 0;
     let mut last_mode = engine.mode();
     let mut last_error = String::new();
+    on_device_active(last_mode == Mode::Device);
     loop {
         let started = now_ms();
         let result = (|| -> Result<(), String> {
@@ -376,6 +435,9 @@ pub fn run_with_led<D: Desktop>(
                         } // 包括失败与可能部分写入的时刻。
                         result?;
                     }
+                    for action in engine.take_actions() {
+                        on_action(action);
+                    }
                     if let Some(observation) = engine.take_memory() {
                         if let Some(recorder) = &recorder {
                             recorder.submit(observation);
@@ -399,7 +461,12 @@ pub fn run_with_led<D: Desktop>(
         }
         if engine.mode() != last_mode {
             log(&format!("mosaico output: {:?}", engine.mode()));
+            let was_device = last_mode == Mode::Device;
             last_mode = engine.mode();
+            let now_device = last_mode == Mode::Device;
+            if was_device != now_device {
+                on_device_active(now_device);
+            }
         }
         std::thread::sleep(Duration::from_millis(
             50u64.saturating_sub(now_ms().saturating_sub(started)),
@@ -685,5 +752,90 @@ mod tests {
         let _ = e.set_led_enabled(false, 5700).unwrap();
         e.tick(5700).unwrap();
         assert!(!e.has_peer());
+    }
+
+    #[test]
+    fn device_action_requires_matching_generation_and_live_confirm_id() {
+        let mut e = Engine::new(Screen::default(), 0);
+        let g = connect(&mut e);
+        let mut s = snapshot("claude-s1");
+        s.pets[0].model["state"] = json!("awaiting");
+        s.pets[0].model["confirm"] = json!({
+            "id": "c-live",
+            "kind": "binary",
+            "title": "Bash",
+            "body": "ls"
+        });
+        e.submit(s.clone(), vec![], 3000, 3000).unwrap();
+        let grant = e
+            .message(
+                json!({"type":"lease_request","boot":"boot1","generation":g,"nonce":2,"version":2,"healthy":true}),
+                3000,
+            )
+            .unwrap();
+        assert_eq!(grant[0]["type"], "grant");
+        e.sent(3000);
+        assert_eq!(e.mode(), Mode::Device);
+
+        let sid_opaque = opaque_id("claude-s1");
+        // 错误 generation 或过期 confirm_id 必须被静默丢弃
+        e.message(
+            json!({"type":"action","boot":"boot1","generation":"wrong","session":sid_opaque,"confirm_id":"c-live","decision":"allow"}),
+            3050,
+        )
+        .unwrap();
+        e.message(
+            json!({"type":"action","boot":"boot1","generation":g,"session":sid_opaque,"confirm_id":"c-old","decision":"allow"}),
+            3050,
+        )
+        .unwrap();
+        assert!(e.take_actions().is_empty());
+
+        // 匹配时正常入队
+        e.message(
+            json!({"type":"action","boot":"boot1","generation":g,"session":sid_opaque,"confirm_id":"c-live","decision":"allow"}),
+            3060,
+        )
+        .unwrap();
+        let actions = e.take_actions();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].sid, "claude-s1");
+        assert_eq!(actions[0].confirm_id, "c-live");
+        assert_eq!(actions[0].decision, "allow");
+
+        // 会话离开 awaiting 后，旧 action 不再受理
+        s.pets[0].model["state"] = json!("running");
+        e.submit(s, vec![], 3100, 3100).unwrap();
+        e.message(
+            json!({"type":"action","boot":"boot1","generation":g,"session":sid_opaque,"confirm_id":"c-live","decision":"deny"}),
+            3110,
+        )
+        .unwrap();
+        assert!(e.take_actions().is_empty());
+
+        // 含 '.' 的 Antigravity ISO 时间戳 ID 或超长 Codex ID 经 wire 清洗后，回传 action 仍精确匹配
+        let mut s2 = snapshot("antigravity-pid-7");
+        s2.pets[0].model["state"] = json!("awaiting");
+        s2.pets[0].model["confirm"] = json!({
+            "id": format!("agy-confirm-2026-12-03T12:00:00.123Z-{}", "x".repeat(60)),
+            "kind": "focus",
+            "title": "执行命令",
+            "body": "ls"
+        });
+        let wire = e.submit(s2, vec![], 3150, 3150).unwrap();
+        let sent_id = wire[0]["sessions"][0]["confirm"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let agy_opaque = opaque_id("antigravity-pid-7");
+        e.message(
+            json!({"type":"action","boot":"boot1","generation":g,"session":agy_opaque,"confirm_id":sent_id,"decision":"focus"}),
+            3160,
+        )
+        .unwrap();
+        let acts = e.take_actions();
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0].sid, "antigravity-pid-7");
+        assert_eq!(acts[0].decision, "focus");
     }
 }
