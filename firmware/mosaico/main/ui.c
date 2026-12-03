@@ -6,9 +6,6 @@
 #include "health.h"
 #include "hero.h"
 #include "idle_screen.h"
-#ifdef ESP_PLATFORM
-#include "interact_hw.h"
-#endif
 #include "panel.h"
 #include "lvgl.h"
 #include "src/misc/cache/instance/lv_image_header_cache.h"
@@ -18,16 +15,6 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
-
-#ifndef ESP_PLATFORM
-static inline void rg_interact_read_pads(bool *l, bool *r) {
-  if (l) *l = false;
-  if (r) *r = false;
-}
-static inline void rg_interact_set_pad_hint(const rg_pad_led_hint *h) {
-  (void)h;
-}
-#endif
 
 // 唯一写入者是 LVGL 任务或持有 BSP 显示锁的调用者。
 static cJSON *model;
@@ -64,9 +51,8 @@ static rg_ui_action pending_action;
 static atomic_bool action_ready;
 static lv_obj_t *confirm_panel, *cf_proj, *cf_count, *cf_back_btn, *cf_title,
     *cf_prev_btn, *cf_next_btn, *cf_term_chip, *cf_scroll, *cf_body,
-    *cf_opt_btns[4], *cf_opt_labels[4], *cf_left_btn, *cf_left_fill,
-    *cf_left_label, *cf_right_btn, *cf_right_fill, *cf_right_label,
-    *cf_focus_btn, *cf_focus_label, *cf_hint;
+    *cf_opt_btns[4], *cf_opt_labels[4], *cf_left_btn, *cf_left_label,
+    *cf_right_btn, *cf_right_label, *cf_focus_btn, *cf_focus_label, *cf_hint;
 static char cf_rendered_id[65];
 static char cf_scroll_id[65];
 static size_t cf_rendered_idx = (size_t)-1;
@@ -214,7 +200,7 @@ static void sanitize_for_font(const lv_font_t *f, const char *src, char *dst,
   }
   dst[out] = '\0';
 }
-static void emit_action(const char *decision, int opt_idx, uint8_t flash_mask) {
+static void emit_action(const char *decision, int opt_idx) {
   const rg_confirm_entry *cur = rg_confirm_current(&confirm_ctrl);
   uint64_t now = rg_now();
   if (!cur || !active || rg_confirm_is_submitting(&confirm_ctrl, now))
@@ -229,7 +215,7 @@ static void emit_action(const char *decision, int opt_idx, uint8_t flash_mask) {
            decision);
   pending_action.option_index = opt_idx;
   atomic_store(&action_ready, true);
-  rg_confirm_begin_submit(&confirm_ctrl, flash_mask, now);
+  rg_confirm_begin_submit(&confirm_ctrl, now);
 }
 static const cJSON *find_session_by_id(const char *id) {
   const cJSON *p;
@@ -260,7 +246,7 @@ static void cf_on_left(lv_event_t *e) {
   if (!cur)
     return;
   if (cur->kind == RG_CONFIRM_BINARY)
-    emit_action("deny", -1, 1U);
+    emit_action("deny", -1);
   else if (cur->kind == RG_CONFIRM_CHOICE)
     rg_confirm_next_option(&confirm_ctrl);
 }
@@ -270,13 +256,13 @@ static void cf_on_right(lv_event_t *e) {
   if (!cur)
     return;
   if (cur->kind == RG_CONFIRM_BINARY)
-    emit_action("allow", -1, 2U);
+    emit_action("allow", -1);
   else if (cur->kind == RG_CONFIRM_CHOICE)
-    emit_action("select", (int)confirm_ctrl.selected_option, 2U);
+    emit_action("select", (int)confirm_ctrl.selected_option);
 }
 static void cf_on_focus(lv_event_t *e) {
   (void)e;
-  emit_action("focus", -1, 3U);
+  emit_action("focus", -1);
 }
 static void cf_on_opt(lv_event_t *e) {
   uint8_t idx = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
@@ -516,7 +502,7 @@ static void draw_usage(uint64_t now) {
       lv_obj_add_flag(tracks[i], LV_OBJ_FLAG_HIDDEN);
   }
 }
-static void draw_confirm(uint64_t now, const rg_pad_led_hint *hint) {
+static void draw_confirm(uint64_t now) {
   bool show = active && model && rg_confirm_is_visible(&confirm_ctrl);
   if (!show) {
     lv_obj_add_flag(confirm_panel, LV_OBJ_FLAG_HIDDEN);
@@ -533,10 +519,6 @@ static void draw_confirm(uint64_t now, const rg_pad_led_hint *hint) {
   lv_obj_remove_flag(confirm_panel, LV_OBJ_FLAG_HIDDEN);
 
   bool submitting = rg_confirm_is_submitting(&confirm_ctrl, now);
-  int lw = (186 * (int)(hint ? hint->left_progress : 0)) / 255;
-  int rw = (186 * (int)(hint ? hint->right_progress : 0)) / 255;
-  lv_obj_set_width(cf_left_fill, lw);
-  lv_obj_set_width(cf_right_fill, rw);
 
   bool dirty = strcmp(cf_rendered_id, cur->confirm_id) != 0 ||
                cf_rendered_idx != confirm_ctrl.index ||
@@ -617,7 +599,6 @@ static void draw_confirm(uint64_t now, const rg_pad_led_hint *hint) {
     lv_obj_set_style_opa(cf_right_btn, btn_opa, 0);
     if (cur->kind == RG_CONFIRM_BINARY) {
       lv_obj_set_style_bg_color(cf_left_btn, lv_color_hex(0x7a2820), 0);
-      lv_obj_set_style_bg_color(cf_left_fill, lv_color_hex(0xf3896e), 0);
       const char *dl = rg_string(cf, "deny_label");
       const char *al = rg_string(cf, "allow_label");
       sanitize_for_font(font20, *dl ? dl : "拒绝", buf, sizeof(buf));
@@ -626,7 +607,6 @@ static void draw_confirm(uint64_t now, const rg_pad_led_hint *hint) {
       set_text(cf_right_label, buf);
     } else {
       lv_obj_set_style_bg_color(cf_left_btn, lv_color_hex(0x0b5286), 0);
-      lv_obj_set_style_bg_color(cf_left_fill, lv_color_hex(0x54b2f1), 0);
       set_text(cf_left_label, "下一项");
       set_text(cf_right_label, "确认");
     }
@@ -645,9 +625,9 @@ static void draw_confirm(uint64_t now, const rg_pad_led_hint *hint) {
   if (submitting) {
     small_text(cf_hint, "已发送，等待处理...");
   } else if (cur->kind == RG_CONFIRM_BINARY) {
-    small_text(cf_hint, "点按按钮或按住下键 0.5 秒");
+    small_text(cf_hint, "点按屏幕按钮确认，右上可回总览");
   } else if (cur->kind == RG_CONFIRM_CHOICE) {
-    small_text(cf_hint, "点选选项或按住下键 0.5 秒");
+    small_text(cf_hint, "点选上方选项后点按确认");
   } else {
     small_text(cf_hint, cur->can_focus ? "请在电脑终端完成确认" : "请切回对应终端处理");
   }
@@ -753,9 +733,6 @@ static void refresh(lv_timer_t *timer) {
   atomic_store(&progressed, (uint32_t)now);
   if (atomic_load(&panel_failed))
     return;
-  bool pad_l = false, pad_r = false;
-  rg_interact_read_pads(&pad_l, &pad_r);
-  // 电容触摸区仅在待确认卡片展示时启用，平时与熄屏期间完全屏蔽，不参与熄屏唤醒。
   bool any_touch =
       touched || lv_indev_get_state(input) == LV_INDEV_STATE_PRESSED;
   // PRESSED 捕获短点按；轮询当前状态覆盖持续按住（PRESSING 不转发给 indev）。
@@ -763,8 +740,6 @@ static void refresh(lv_timer_t *timer) {
   touched = false;
   bool off = atomic_load(&dark);
   if (!on) {
-    rg_pad_led_hint off_hint = {0};
-    rg_interact_set_pad_hint(&off_hint);
     if (!off) {
       if (!rg_panel_set_on(false)) {
         atomic_store(&panel_failed, true);
@@ -777,32 +752,10 @@ static void refresh(lv_timer_t *timer) {
     }
     return;
   }
-  rg_pad_led_hint pad_hint = {0};
-  rg_pad_action pad_act =
-      rg_confirm_tick_pads(&confirm_ctrl, pad_l, pad_r, now, &pad_hint);
-  rg_interact_set_pad_hint(&pad_hint);
-  if (pad_act != RG_PAD_NONE) {
-    const rg_confirm_entry *cur = rg_confirm_current(&confirm_ctrl);
-    if (cur) {
-      if (pad_act == RG_PAD_BOTH && cur->can_focus) {
-        emit_action("focus", -1, 3U);
-      } else if (pad_act == RG_PAD_LEFT) {
-        if (cur->kind == RG_CONFIRM_BINARY)
-          emit_action("deny", -1, 1U);
-        else if (cur->kind == RG_CONFIRM_CHOICE)
-          rg_confirm_next_option(&confirm_ctrl);
-      } else if (pad_act == RG_PAD_RIGHT) {
-        if (cur->kind == RG_CONFIRM_BINARY)
-          emit_action("allow", -1, 2U);
-        else if (cur->kind == RG_CONFIRM_CHOICE)
-          emit_action("select", (int)confirm_ctrl.selected_option, 2U);
-      }
-    }
-  }
   if (off)
     lv_display_enable_invalidation(display, true);
   draw_frame(now, off);
-  draw_confirm(now, &pad_hint);
+  draw_confirm(now);
   if (off) {
     // 先写入最新的完整帧，再让面板发光，避免短暂出现熄屏前的旧状态。
     uint32_t previous = frames;
@@ -911,6 +864,7 @@ bool rg_ui_init(void) {
 
   cf_back_btn = box(confirm_panel, 338, 10, 76, 30, 0x242933);
   lv_obj_set_style_radius(cf_back_btn, 10, 0);
+  lv_obj_set_ext_click_area(cf_back_btn, 10);
   lv_obj_add_flag(cf_back_btn, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_event_cb(cf_back_btn, cf_on_back, LV_EVENT_CLICKED, NULL);
   lv_obj_t *back_lbl = label(cf_back_btn, 0, 3, 76, font16);
@@ -919,6 +873,7 @@ bool rg_ui_init(void) {
 
   cf_prev_btn = box(confirm_panel, 24, 48, 36, 32, 0x242933);
   lv_obj_set_style_radius(cf_prev_btn, 8, 0);
+  lv_obj_set_ext_click_area(cf_prev_btn, 8);
   lv_obj_add_flag(cf_prev_btn, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_event_cb(cf_prev_btn, cf_on_prev, LV_EVENT_CLICKED, NULL);
   lv_obj_t *prev_lbl = label(cf_prev_btn, 0, 4, 36, font20);
@@ -930,6 +885,7 @@ bool rg_ui_init(void) {
 
   cf_term_chip = box(confirm_panel, 344, 48, 70, 32, 0x164d7a);
   lv_obj_set_style_radius(cf_term_chip, 8, 0);
+  lv_obj_set_ext_click_area(cf_term_chip, 8);
   lv_obj_add_flag(cf_term_chip, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_event_cb(cf_term_chip, cf_on_focus, LV_EVENT_CLICKED, NULL);
   lv_obj_t *term_lbl = label(cf_term_chip, 0, 4, 70, font20);
@@ -938,6 +894,7 @@ bool rg_ui_init(void) {
 
   cf_next_btn = box(confirm_panel, 420, 48, 36, 32, 0x242933);
   lv_obj_set_style_radius(cf_next_btn, 8, 0);
+  lv_obj_set_ext_click_area(cf_next_btn, 8);
   lv_obj_add_flag(cf_next_btn, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_event_cb(cf_next_btn, cf_on_next, LV_EVENT_CLICKED, NULL);
   lv_obj_t *next_lbl = label(cf_next_btn, 0, 4, 36, font20);
@@ -987,19 +944,15 @@ bool rg_ui_init(void) {
 
   cf_left_btn = box(confirm_panel, 44, 356, 186, 64, 0x7a2820);
   lv_obj_set_style_radius(cf_left_btn, 14, 0);
-  lv_obj_set_style_clip_corner(cf_left_btn, true, 0);
   lv_obj_add_flag(cf_left_btn, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_event_cb(cf_left_btn, cf_on_left, LV_EVENT_CLICKED, NULL);
-  cf_left_fill = box(cf_left_btn, 0, 0, 0, 64, 0xf3896e);
   cf_left_label = label(cf_left_btn, 0, 20, 186, font20);
   lv_obj_set_style_text_align(cf_left_label, LV_TEXT_ALIGN_CENTER, 0);
 
   cf_right_btn = box(confirm_panel, 250, 356, 186, 64, 0x086646);
   lv_obj_set_style_radius(cf_right_btn, 14, 0);
-  lv_obj_set_style_clip_corner(cf_right_btn, true, 0);
   lv_obj_add_flag(cf_right_btn, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_event_cb(cf_right_btn, cf_on_right, LV_EVENT_CLICKED, NULL);
-  cf_right_fill = box(cf_right_btn, 0, 0, 0, 64, 0x4bc695);
   cf_right_label = label(cf_right_btn, 0, 20, 186, font20);
   lv_obj_set_style_text_align(cf_right_label, LV_TEXT_ALIGN_CENTER, 0);
 
@@ -1096,8 +1049,6 @@ bool rg_ui_active(bool value) {
     cf_scroll_id[0] = '\0';
     focus_id[0] = 0;
     lv_obj_add_flag(confirm_panel, LV_OBJ_FLAG_HIDDEN);
-    rg_pad_led_hint off_hint = {0};
-    rg_interact_set_pad_hint(&off_hint);
   }
   if (active && schedule.count) {
     lv_obj_remove_flag(business, LV_OBJ_FLAG_HIDDEN);

@@ -1,13 +1,10 @@
 #include "interact_hw.h"
 
 #include "bsp/subboard.h"
-#include "confirm_ctrl.h"
 #include "device.h"
-#include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "driver/rmt_encoder.h"
 #include "driver/rmt_tx.h"
-#include "driver/touch_sens.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
@@ -17,7 +14,6 @@
 #include "led_pattern.h"
 #include "soc/soc_caps.h"
 #include "ui.h"
-#include <stdatomic.h>
 #include <string.h>
 
 static const char *TAG = "rg_interact";
@@ -43,24 +39,18 @@ static const char *TAG = "rg_interact";
 #define INTERACT_ADC_ATTEN ADC_ATTEN_DB_12
 #endif
 
-// 物理串联前 4 颗（0..3）为顶部灯带；实机丝印确认正放时左触摸区上方为 LED5、右触摸区上方为 LED4。
-// 右槽物理旋转 180 度，因此顶部 4 颗与左右按键灯均按槽位翻转对齐。
+// 实机核对：底部扩展槽（SLOT_RIGHT / 0x51）正放，顶部左→右为 LED0..LED3；
+// 顶部扩展槽（SLOT_LEFT / 0x50）倒置 180°，物理顺序倒置。
+// 按键下方 LED4/LED5 固定置灭，待后续加装 MX 机械按键再启用（见 #56）。
 static const uint8_t k_slot_led_map[BSP_SUBBOARD_SLOT_COUNT][RG_LED_COUNT] = {
-    {0, 1, 2, 3},
     {3, 2, 1, 0},
-};
-static const uint8_t k_slot_pad_led_map[BSP_SUBBOARD_SLOT_COUNT][2] = {
-    {5, 4}, // 左槽（正放）：逻辑左=LED5，逻辑右=LED4
-    {4, 5}, // 右槽（旋转 180°）：逻辑左=LED4，逻辑右=LED5
+    {0, 1, 2, 3},
 };
 
 static StaticSemaphore_t s_lock_storage;
 static SemaphoreHandle_t s_lock;
 static TaskHandle_t s_task;
 static rg_led_state s_led;
-static rg_pad_led_hint s_pad_hint;
-static atomic_bool s_pad_left;
-static atomic_bool s_pad_right;
 
 typedef struct {
   bool attached;
@@ -70,161 +60,9 @@ typedef struct {
   rmt_encoder_handle_t rmt_enc;
   adc_oneshot_unit_handle_t adc;
   adc_channel_t ldr_channel;
-  touch_sensor_handle_t touch_ctrl;
-  touch_channel_handle_t touch_left;
-  touch_channel_handle_t touch_right;
-  int touch_left_id;
-  int touch_right_id;
-  bool touch_enabled;
-  bool touch_running;
-  rg_rgb last_frame[RG_LED_HW_COUNT];
+  rg_rgb last_frame[RG_LED_COUNT];
   bool frame_valid;
 } hw_ctx_t;
-
-static int gpio_to_touch_ch(gpio_num_t io) {
-  if (io < GPIO_NUM_6 || io > GPIO_NUM_19)
-    return -1;
-  return (int)io - (int)GPIO_NUM_6;
-}
-
-static bool IRAM_ATTR touch_on_active(touch_sensor_handle_t sens,
-                                      const touch_active_event_data_t *ev,
-                                      void *ctx) {
-  (void)sens;
-  hw_ctx_t *hw = (hw_ctx_t *)ctx;
-  if (ev->chan_id == hw->touch_left_id)
-    atomic_store_explicit(&s_pad_left, true, memory_order_relaxed);
-  if (ev->chan_id == hw->touch_right_id)
-    atomic_store_explicit(&s_pad_right, true, memory_order_relaxed);
-  return false;
-}
-
-static bool IRAM_ATTR touch_on_inactive(touch_sensor_handle_t sens,
-                                        const touch_inactive_event_data_t *ev,
-                                        void *ctx) {
-  (void)sens;
-  hw_ctx_t *hw = (hw_ctx_t *)ctx;
-  if (ev->chan_id == hw->touch_left_id)
-    atomic_store_explicit(&s_pad_left, false, memory_order_relaxed);
-  if (ev->chan_id == hw->touch_right_id)
-    atomic_store_explicit(&s_pad_right, false, memory_order_relaxed);
-  return false;
-}
-
-static void touch_stop(hw_ctx_t *hw) {
-  if (hw->touch_running && hw->touch_ctrl) {
-    (void)touch_sensor_stop_continuous_scanning(hw->touch_ctrl);
-    hw->touch_running = false;
-  }
-  if (hw->touch_enabled && hw->touch_ctrl) {
-    (void)touch_sensor_disable(hw->touch_ctrl);
-    hw->touch_enabled = false;
-  }
-  // 必须先停止连续扫描与控制器，再清零按压状态，杜绝 ISR 竞态卡死按压态。
-  atomic_store_explicit(&s_pad_left, false, memory_order_relaxed);
-  atomic_store_explicit(&s_pad_right, false, memory_order_relaxed);
-  if (hw->touch_left) {
-    (void)touch_sensor_del_channel(hw->touch_left);
-    hw->touch_left = NULL;
-  }
-  if (hw->touch_right) {
-    (void)touch_sensor_del_channel(hw->touch_right);
-    hw->touch_right = NULL;
-  }
-  if (hw->touch_ctrl) {
-    (void)touch_sensor_del_controller(hw->touch_ctrl);
-    hw->touch_ctrl = NULL;
-  }
-  hw->touch_left_id = -1;
-  hw->touch_right_id = -1;
-}
-
-static void touch_start(hw_ctx_t *hw, bsp_subboard_slot_t slot) {
-  gpio_num_t key_l_io = bsp_subboard_map_gpio(slot, GPIO_NUM_13);
-  gpio_num_t key_r_io = bsp_subboard_map_gpio(slot, GPIO_NUM_12);
-  // 右槽旋转 180° 后物理左右互换
-  gpio_num_t logical_l = slot == BSP_SUBBOARD_SLOT_RIGHT ? key_r_io : key_l_io;
-  gpio_num_t logical_r = slot == BSP_SUBBOARD_SLOT_RIGHT ? key_l_io : key_r_io;
-  int ch_l = gpio_to_touch_ch(logical_l);
-  int ch_r = gpio_to_touch_ch(logical_r);
-  if (ch_l < 0 || ch_r < 0) {
-    ESP_LOGW(TAG, "触摸通道不可用 (GPIO%d/GPIO%d)", logical_l, logical_r);
-    return;
-  }
-  (void)gpio_reset_pin(logical_l);
-  (void)gpio_reset_pin(logical_r);
-  vTaskDelay(pdMS_TO_TICKS(20));
-
-  touch_sensor_sample_config_t sample_cfg[1] = {
-      TOUCH_SENSOR_V3_DEFAULT_SAMPLE_CONFIG(8, 1, 1),
-  };
-  touch_sensor_config_t sens_cfg =
-      TOUCH_SENSOR_DEFAULT_BASIC_CONFIG(1, sample_cfg);
-  if (touch_sensor_new_controller(&sens_cfg, &hw->touch_ctrl) != ESP_OK) {
-    ESP_LOGW(TAG, "触摸控制器创建失败，降级仅屏幕触摸");
-    return;
-  }
-  touch_channel_config_t chan_cfg = {.active_thresh = {500}};
-  if (touch_sensor_new_channel(hw->touch_ctrl, ch_l, &chan_cfg,
-                               &hw->touch_left) != ESP_OK ||
-      touch_sensor_new_channel(hw->touch_ctrl, ch_r, &chan_cfg,
-                               &hw->touch_right) != ESP_OK) {
-    ESP_LOGW(TAG, "触摸通道创建失败 (CH%d/CH%d)", ch_l, ch_r);
-    touch_stop(hw);
-    return;
-  }
-  touch_sensor_filter_config_t filter_cfg = TOUCH_SENSOR_DEFAULT_FILTER_CONFIG();
-  (void)touch_sensor_config_filter(hw->touch_ctrl, &filter_cfg);
-
-  // 初始 3 次采样取得静止基线，再按相对阈值（约 2%，下限 60）配置防误触门限
-  if (touch_sensor_enable(hw->touch_ctrl) != ESP_OK) {
-    touch_stop(hw);
-    return;
-  }
-  for (int i = 0; i < 3; i++) {
-    (void)touch_sensor_trigger_oneshot_scanning(hw->touch_ctrl, 500);
-  }
-  uint32_t bm_l[1] = {0}, bm_r[1] = {0};
-  (void)touch_channel_read_data(hw->touch_left, TOUCH_CHAN_DATA_TYPE_BENCHMARK,
-                                bm_l);
-  (void)touch_channel_read_data(hw->touch_right, TOUCH_CHAN_DATA_TYPE_BENCHMARK,
-                                bm_r);
-  (void)touch_sensor_disable(hw->touch_ctrl);
-
-  uint32_t th_l = bm_l[0] / 50U;
-  uint32_t th_r = bm_r[0] / 50U;
-  if (th_l < 60U)
-    th_l = 60U;
-  if (th_r < 60U)
-    th_r = 60U;
-  touch_channel_config_t cfg_l = {.active_thresh = {th_l}};
-  touch_channel_config_t cfg_r = {.active_thresh = {th_r}};
-  (void)touch_sensor_reconfig_channel(hw->touch_left, &cfg_l);
-  (void)touch_sensor_reconfig_channel(hw->touch_right, &cfg_r);
-
-  hw->touch_left_id = ch_l;
-  hw->touch_right_id = ch_r;
-  touch_event_callbacks_t cbs = {
-      .on_active = touch_on_active,
-      .on_inactive = touch_on_inactive,
-  };
-  if (touch_sensor_register_callbacks(hw->touch_ctrl, &cbs, hw) != ESP_OK ||
-      touch_sensor_enable(hw->touch_ctrl) != ESP_OK) {
-    ESP_LOGW(TAG, "触摸控制器使能失败，降级仅屏幕触摸");
-    touch_stop(hw);
-    return;
-  }
-  hw->touch_enabled = true;
-  if (touch_sensor_start_continuous_scanning(hw->touch_ctrl) != ESP_OK) {
-    ESP_LOGW(TAG, "触摸连续扫描启动失败，降级仅屏幕触摸");
-    touch_stop(hw);
-    return;
-  }
-  hw->touch_running = true;
-  ESP_LOGI(TAG, "电容触摸已就绪: L=CH%d(bm=%lu,th=%lu) R=CH%d(bm=%lu,th=%lu)",
-           ch_l, (unsigned long)bm_l[0], (unsigned long)th_l, ch_r,
-           (unsigned long)bm_r[0], (unsigned long)th_r);
-}
 
 static uint16_t read_le16(const uint8_t *p) {
   return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
@@ -266,24 +104,17 @@ static bool probe_interact_eeprom(i2c_master_bus_handle_t bus,
   return read_le16(raw + 0x42U) <= 0x40U;
 }
 
-static bool send_leds(hw_ctx_t *hw, const rg_rgb leds[RG_LED_HW_COUNT]) {
+static bool send_leds(hw_ctx_t *hw, const rg_rgb leds[RG_LED_COUNT]) {
   if (!hw->rmt_chan || !hw->rmt_enc)
     return false;
-  // 逻辑帧：[0..3]=顶部灯语，[4]=逻辑左键灯，[5]=逻辑右键灯；按槽位映射到物理 6 颗串联序号。
+  // 发送完整 6 颗串联帧：仅填充顶部 4 颗，按键下方 LED4/LED5 显式输出 (0,0,0)。
   uint8_t grb[RG_LED_HW_COUNT * 3U] = {0};
-  const uint8_t *top_map = k_slot_led_map[hw->slot];
+  const uint8_t *map = k_slot_led_map[hw->slot];
   for (size_t i = 0; i < RG_LED_COUNT; i++) {
-    uint8_t dst = top_map[i];
+    uint8_t dst = map[i];
     grb[dst * 3U + 0U] = leds[i].g;
     grb[dst * 3U + 1U] = leds[i].r;
     grb[dst * 3U + 2U] = leds[i].b;
-  }
-  const uint8_t *pad_map = k_slot_pad_led_map[hw->slot];
-  for (size_t i = 0; i < 2; i++) {
-    uint8_t dst = pad_map[i];
-    grb[dst * 3U + 0U] = leds[RG_LED_COUNT + i].g;
-    grb[dst * 3U + 1U] = leds[RG_LED_COUNT + i].r;
-    grb[dst * 3U + 2U] = leds[RG_LED_COUNT + i].b;
   }
   const rmt_transmit_config_t tx_cfg = {.loop_count = 0};
   if (rmt_transmit(hw->rmt_chan, hw->rmt_enc, grb, sizeof(grb), &tx_cfg) !=
@@ -296,9 +127,8 @@ static bool send_leds(hw_ctx_t *hw, const rg_rgb leds[RG_LED_HW_COUNT]) {
 }
 
 static void hw_detach(hw_ctx_t *hw) {
-  touch_stop(hw);
   if (hw->rmt_chan && hw->rmt_enc) {
-    rg_rgb zeros[RG_LED_HW_COUNT] = {0};
+    rg_rgb zeros[RG_LED_COUNT] = {0};
     (void)send_leds(hw, zeros);
   }
   if (hw->rmt_chan) {
@@ -374,13 +204,11 @@ static bool hw_attach(hw_ctx_t *hw, bsp_subboard_slot_t slot, uint8_t addr) {
   hw->eeprom_addr = addr;
   hw->attached = true;
   hw->frame_valid = false;
-  rg_rgb zeros[RG_LED_HW_COUNT] = {0};
+  rg_rgb zeros[RG_LED_COUNT] = {0};
   (void)send_leds(hw, zeros);
-  touch_start(hw, slot);
-  ESP_LOGI(TAG, "互动模块已挂载: slot=%s addr=0x%02X ws2812=GPIO%d ldr=GPIO%d(%s) touch=%s",
+  ESP_LOGI(TAG, "互动模块已挂载: slot=%s addr=0x%02X ws2812=GPIO%d ldr=GPIO%d(%s)",
            slot == BSP_SUBBOARD_SLOT_LEFT ? "left" : "right", addr, ws_io,
-           ldr_io, hw->adc ? "adc" : "fallback",
-           hw->touch_running ? "on" : "off");
+           ldr_io, hw->adc ? "adc" : "fallback");
   return true;
 }
 
@@ -488,12 +316,10 @@ static void interact_task(void *context) {
       sample_ldr(&hw);
     }
 
-    rg_rgb frame[RG_LED_HW_COUNT] = {0};
+    rg_rgb frame[RG_LED_COUNT];
     bool screen_on = rg_ui_screen_on();
     xSemaphoreTake(s_lock, portMAX_DELAY);
     rg_led_render(&s_led, now, screen_on, frame);
-    rg_led_render_pads(&s_led, &s_pad_hint, now, screen_on,
-                       &frame[RG_LED_COUNT], &frame[RG_LED_COUNT + 1]);
     xSemaphoreGive(s_lock);
 
     if (!hw.frame_valid || memcmp(frame, hw.last_frame, sizeof(frame)) != 0) {
@@ -569,23 +395,4 @@ void rg_interact_apply_snapshot(const cJSON *snapshot, uint64_t now) {
   if (s_task)
     xTaskNotifyGive(s_task);
   xSemaphoreGive(s_lock);
-}
-
-void rg_interact_set_pad_hint(const rg_pad_led_hint *hint) {
-  if (!s_lock || !hint)
-    return;
-  if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(5)) != pdTRUE)
-    return;
-  bool changed = memcmp(&s_pad_hint, hint, sizeof(s_pad_hint)) != 0;
-  s_pad_hint = *hint;
-  if (changed && s_task)
-    xTaskNotifyGive(s_task);
-  xSemaphoreGive(s_lock);
-}
-
-void rg_interact_read_pads(bool *left, bool *right) {
-  if (left)
-    *left = atomic_load_explicit(&s_pad_left, memory_order_relaxed);
-  if (right)
-    *right = atomic_load_explicit(&s_pad_right, memory_order_relaxed);
 }

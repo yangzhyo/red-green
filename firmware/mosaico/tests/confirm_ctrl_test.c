@@ -47,59 +47,39 @@ static void test_auto_open_dismiss_and_reopen_on_new_id(void) {
   assert(rg_confirm_current(&c) == NULL);
 }
 
-static void test_hold_to_confirm_anti_accidental_touch(void) {
+static void test_navigation_options_and_submit_lock(void) {
   rg_confirm_ctrl c;
   rg_confirm_init(&c);
-  rg_confirm_entry a = make_item("s1", "c1", RG_CONFIRM_BINARY, 0, true);
-  rg_confirm_apply(&c, &a, 1, 1000);
+  rg_confirm_entry two[2] = {
+      make_item("s1", "c1", RG_CONFIRM_CHOICE, 3, true),
+      make_item("s2", "c2", RG_CONFIRM_BINARY, 0, true),
+  };
+  rg_confirm_apply(&c, two, 2, 1000);
+  assert(c.selected_option == 0);
+  rg_confirm_next_option(&c);
+  assert(c.selected_option == 1);
+  rg_confirm_select_option(&c, 2);
+  assert(c.selected_option == 2);
 
-  rg_pad_led_hint h;
-  // 轻碰 200 ms 就松手：绝不触发
-  assert(rg_confirm_tick_pads(&c, false, true, 1000, &h) == RG_PAD_NONE);
-  assert(h.right_progress == 0);
-  assert(rg_confirm_tick_pads(&c, false, true, 1200, &h) == RG_PAD_NONE);
-  assert(h.right_progress > 0 && h.right_progress < 255);
-  assert(rg_confirm_tick_pads(&c, false, false, 1250, &h) == RG_PAD_NONE);
-  assert(h.right_progress == 0);
+  // 切卡后选项索引归零
+  rg_confirm_next(&c);
+  assert(!strcmp(rg_confirm_current(&c)->confirm_id, "c2"));
+  assert(c.selected_option == 0);
 
-  // 持续按住 450 ms：精确触发一次并锁住直到松手
-  assert(rg_confirm_tick_pads(&c, false, true, 2000, &h) == RG_PAD_NONE);
-  assert(rg_confirm_tick_pads(&c, false, true, 2449, &h) == RG_PAD_NONE);
-  assert(rg_confirm_tick_pads(&c, false, true, 2450, &h) == RG_PAD_RIGHT);
-  assert(h.right_flash);
-  assert(rg_confirm_tick_pads(&c, false, true, 2600, &h) == RG_PAD_NONE);
-
-  // 提交中屏蔽所有触摸，直到新快照清除旧 confirm_id
-  rg_confirm_begin_submit(&c, 2U, 2450);
+  // 提交锁在超时前锁定当前卡，超时或新快照清除后解锁
+  rg_confirm_begin_submit(&c, 2000);
   assert(rg_confirm_is_submitting(&c, 2500));
-  assert(rg_confirm_tick_pads(&c, false, false, 2700, &h) == RG_PAD_NONE);
-  assert(rg_confirm_tick_pads(&c, true, false, 3000, &h) == RG_PAD_NONE);
-  assert(rg_confirm_tick_pads(&c, true, false, 3600, &h) == RG_PAD_NONE);
-}
+  assert(!rg_confirm_is_submitting(&c, 2000 + RG_CONFIRM_SUBMIT_TIMEOUT_MS));
 
-static void test_both_pads_focus_and_focus_only_blocks_single_pad(void) {
-  rg_confirm_ctrl c;
-  rg_confirm_init(&c);
-  rg_confirm_entry f = make_item("s1", "c-focus", RG_CONFIRM_FOCUS, 0, true);
-  rg_confirm_apply(&c, &f, 1, 100);
-
-  rg_pad_led_hint h;
-  // 仅聚焦卡片：单侧触摸不生效
-  assert(rg_confirm_tick_pads(&c, true, false, 100, &h) == RG_PAD_NONE);
-  assert(rg_confirm_tick_pads(&c, true, false, 700, &h) == RG_PAD_NONE);
-  assert(h.left_progress == 0);
-
-  // 双键同按住 450 ms：触发聚焦终端
-  assert(rg_confirm_tick_pads(&c, false, false, 800, &h) == RG_PAD_NONE);
-  assert(rg_confirm_tick_pads(&c, true, true, 1000, &h) == RG_PAD_NONE);
-  assert(rg_confirm_tick_pads(&c, true, true, 1450, &h) == RG_PAD_BOTH);
-  assert(h.left_flash && h.right_flash);
+  rg_confirm_begin_submit(&c, 7000);
+  assert(rg_confirm_is_submitting(&c, 7100));
+  rg_confirm_apply(&c, &two[0], 1, 7200);
+  assert(!rg_confirm_is_submitting(&c, 7300));
 }
 
 int main(void) {
   test_auto_open_dismiss_and_reopen_on_new_id();
-  test_hold_to_confirm_anti_accidental_touch();
-  test_both_pads_focus_and_focus_only_blocks_single_pad();
+  test_navigation_options_and_submit_lock();
   puts("confirm_ctrl_test: ok");
   return 0;
 }
