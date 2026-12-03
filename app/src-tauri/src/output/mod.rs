@@ -1,3 +1,4 @@
+pub mod confirm;
 pub mod coordinator;
 pub mod memory;
 pub mod model;

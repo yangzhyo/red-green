@@ -103,6 +103,68 @@ export function resolveTranscriptPath(cid, reportedPath, homeDir = os.homedir(),
   return "";
 }
 
+export function extractLastPendingTool(jsonlContent) {
+  if (typeof jsonlContent !== "string" || !jsonlContent) return null;
+  const lines = jsonlContent.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const raw = lines[i].trim();
+    if (!raw) continue;
+    let row;
+    try {
+      row = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    if (row?.type === "USER_INPUT") break;
+    const calls = Array.isArray(row?.tool_calls) ? row.tool_calls : [];
+    if (calls.length === 0) continue;
+    const tc = calls.at(-1);
+    const name = typeof tc?.name === "string" && tc.name.trim() ? tc.name.trim() : "";
+    if (!name) continue;
+    const args =
+      (tc?.args && typeof tc.args === "object" && tc.args) ||
+      (tc?.arguments && typeof tc.arguments === "object" && tc.arguments) ||
+      {};
+    if (name === "run_command") {
+      const cmd = typeof args.CommandLine === "string" ? args.CommandLine.trim() : "";
+      const summary = typeof args.toolSummary === "string" ? args.toolSummary.trim() : "";
+      const body = cmd && summary ? `${cmd}\n${summary}` : cmd || summary || "等待确认执行命令";
+      return { title: "执行命令", body: sliceStart(body, 400) };
+    }
+    if (name === "write_file" || name === "edit_file") {
+      const target = typeof args.Path === "string" ? args.Path.trim() : "";
+      return {
+        title: name === "write_file" ? "写入文件" : "修改文件",
+        body: sliceStart(target || `等待确认 ${name}`, 400),
+      };
+    }
+    if (name === "ask_question") {
+      const q = args.questions?.[0];
+      const prompt = typeof q?.question === "string" ? q.question.trim() : "";
+      const opts = Array.isArray(q?.options)
+        ? q.options.filter((o) => typeof o === "string" && o.trim()).slice(0, 4)
+        : [];
+      const body = opts.length
+        ? `${prompt}\n${opts.map((o, idx) => `${idx + 1}. ${o}`).join("\n")}`
+        : prompt || "等待选择确认";
+      return { title: "选择确认", body: sliceStart(body, 400) };
+    }
+    const parts = [];
+    for (const [k, v] of Object.entries(args)) {
+      if (v == null || v === "") continue;
+      const rendered = typeof v === "string" ? v : JSON.stringify(v);
+      if (!rendered) continue;
+      parts.push(`${k}: ${sliceStart(rendered, 100)}`);
+      if (parts.length >= 3) break;
+    }
+    return {
+      title: sliceStart(name, 64),
+      body: sliceStart(parts.join("\n") || `等待确认 ${name}`, 400),
+    };
+  }
+  return null;
+}
+
 // 仅提取当前回合（最后一条用户提问之后）的最终可见助手答复。
 // 跳过带 tool_calls 的中间过渡文本，且若后续又执行了工具（GENERIC），清除旧答复，
 // 避免用户在工具阶段按 Esc 取消时把中间过渡句误判为已完成。
@@ -313,12 +375,25 @@ export function nextSessionState({
   if (kind === "pretool") {
     const toolName = String(payload?.toolCall?.name ?? "").toLowerCase();
     if (toolName !== "ask_question") return null;
-    const firstQ = payload?.toolCall?.args?.questions?.[0]?.question ?? "";
+    const first = payload?.toolCall?.args?.questions?.[0];
+    const firstQ = typeof first?.question === "string" ? first.question.trim() : "";
+    const opts = Array.isArray(first?.options)
+      ? first.options.filter((o) => typeof o === "string" && o.trim()).slice(0, 4)
+      : [];
+    const confirmBody = opts.length
+      ? `${firstQ}\n${opts.map((o, idx) => `${idx + 1}. ${o}`).join("\n")}`
+      : firstQ || "Antigravity CLI 正在等待你的选择";
     return {
       conversation_id: cid,
       title,
       state: "awaiting",
-      detail: sliceStart(typeof firstQ === "string" ? firstQ : "", 300),
+      detail: sliceStart(firstQ, 300),
+      confirm: {
+        id: `agy-ask-${nowIso}`,
+        kind: "focus",
+        title: "选择确认",
+        body: sliceStart(confirmBody, 400),
+      },
       since: nowIso,
       event: "PreToolUse:ask_question",
     };
@@ -377,22 +452,48 @@ export function nextSessionState({
   const confirmPending = payload?.tool_confirmation_pending === true;
   if (confirmPending) {
     const unchanged = prevState === "awaiting" && prevEvent === "statusLine:confirm";
+    const tool = extractLastPendingTool(transcriptText);
+    const confirmId = unchanged && prev?.confirm?.id ? prev.confirm.id : `agy-confirm-${nowIso}`;
+    const confirm = tool
+      ? { id: confirmId, kind: "focus", title: tool.title, body: tool.body }
+      : unchanged && prev?.confirm
+        ? prev.confirm
+        : {
+            id: confirmId,
+            kind: "focus",
+            title: "工具权限确认",
+            body: "Antigravity CLI 正在等待权限确认，请切回终端查看",
+          };
     return {
       conversation_id: cid,
       title,
       state: "awaiting",
-      detail: unchanged ? prevDetail : "",
+      detail: tool ? sliceStart(tool.body, 300) : unchanged ? prevDetail : "",
+      confirm,
       since: unchanged && prevSince ? prevSince : nowIso,
       event: "statusLine:confirm",
     };
   }
   if (agentState === "reviewing") {
     const unchanged = prevState === "awaiting" && prevEvent === "statusLine:reviewing";
+    const tool = extractLastPendingTool(transcriptText);
+    const confirmId = unchanged && prev?.confirm?.id ? prev.confirm.id : `agy-review-${nowIso}`;
+    const confirm = tool
+      ? { id: confirmId, kind: "focus", title: tool.title, body: tool.body }
+      : unchanged && prev?.confirm
+        ? prev.confirm
+        : {
+            id: confirmId,
+            kind: "focus",
+            title: "产物评审确认",
+            body: "Antigravity CLI 正在等待评审确认，请切回终端查看",
+          };
     return {
       conversation_id: cid,
       title,
       state: "awaiting",
-      detail: unchanged ? prevDetail : "",
+      detail: tool ? sliceStart(tool.body, 300) : unchanged ? prevDetail : "",
+      confirm,
       since: unchanged && prevSince ? prevSince : nowIso,
       event: "statusLine:reviewing",
     };
@@ -416,6 +517,7 @@ export function nextSessionState({
         title,
         state: "awaiting",
         detail: prevDetail,
+        ...(prev?.confirm ? { confirm: prev.confirm } : {}),
         since: prevSince || nowIso,
         event: prevEvent,
       };
@@ -786,13 +888,16 @@ export function handleEvent(kind, payload, opts = {}) {
       writeReaderMapping(dir, effectiveCid, resolvedTranscript);
     }
 
+    const agentStateLower = String(payload?.agent_state ?? "idle").toLowerCase();
     const needsTranscript =
       kind === "stop" ||
       (kind === "statusline" &&
-        String(payload?.agent_state ?? "idle").toLowerCase() === "idle" &&
-        prev &&
-        (!prev.conversation_id || prev.conversation_id === effectiveCid) &&
-        !TERMINAL_STATES.has(prev.state));
+        (payload?.tool_confirmation_pending === true ||
+          agentStateLower === "reviewing" ||
+          (agentStateLower === "idle" &&
+            prev &&
+            (!prev.conversation_id || prev.conversation_id === effectiveCid) &&
+            !TERMINAL_STATES.has(prev.state))));
     const transcriptText = needsTranscript ? readTranscriptTail(resolvedTranscript) : "";
 
     const transition = nextSessionState({ kind, payload, prev, transcriptText, nowIso });
@@ -823,6 +928,9 @@ export function handleEvent(kind, payload, opts = {}) {
       project,
       tty: effectiveTty,
       detail: transition.detail,
+      ...(transition.state === "awaiting" && transition.confirm
+        ? { confirm: { ...transition.confirm, can_focus: Boolean(effectiveTty) } }
+        : {}),
       since: transition.since,
       event: transition.event,
     };
@@ -838,6 +946,7 @@ export function handleEvent(kind, payload, opts = {}) {
       prev.cwd === next.cwd &&
       prev.project === next.project &&
       prev.detail === next.detail &&
+      JSON.stringify(prev.confirm ?? null) === JSON.stringify(next.confirm ?? null) &&
       prev.event === next.event;
     if (sameSnapshot) {
       return { written: false, reason: "unchanged", session: next };

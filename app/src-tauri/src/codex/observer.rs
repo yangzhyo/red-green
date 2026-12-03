@@ -70,13 +70,39 @@ impl Observer {
                 }
                 Err(error) => return Err(error),
             };
+            let turn = turns["data"].as_array().and_then(|a| a.first());
+            let awaiting = thread["status"]["type"] == "active"
+                && thread["status"]["activeFlags"]
+                    .as_array()
+                    .is_some_and(|flags| {
+                        flags
+                            .iter()
+                            .any(|f| f == "waitingOnApproval" || f == "waitingOnUserInput")
+                    });
+            let extra_items = if awaiting {
+                let turn_id = turn.and_then(|t| t["id"].as_str());
+                rpc.call(
+                    "thread/items/list",
+                    json!({"threadId":id,"turnId":turn_id,"sortDirection":"desc","limit":8}),
+                )
+                .ok()
+                .and_then(|res| res["data"].as_array().cloned())
+                .map(|mut items| {
+                    // sortDirection=desc 返回倒序，反转回时间升序，与 turn.items 保持一致。
+                    items.reverse();
+                    items
+                })
+            } else {
+                None
+            };
             let project = self
                 .projects
                 .entry(id.clone())
                 .or_insert_with(|| project_name(thread["cwd"].as_str().unwrap_or("")));
-            let session = model::session(
+            let session = model::session_with_items(
                 &thread,
-                turns["data"].as_array().and_then(|a| a.first()),
+                turn,
+                extra_items.as_deref(),
                 tty,
                 project,
             );

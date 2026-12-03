@@ -15,11 +15,13 @@ mod desktop_output;
 mod ghostty;
 mod reader_menu;
 use red_green::output::{
-    model::{Call, OutputSnapshot},
+    confirm::{ConfirmHub, ConfirmReply},
+    model::{Call, DeviceAction, OutputSnapshot},
     runtime::{self, Control},
 };
 
 static CODEX: LazyLock<Mutex<Snapshot>> = LazyLock::new(|| Mutex::new(Snapshot::default()));
+static CONFIRM_HUB: LazyLock<Mutex<Option<ConfirmHub>>> = LazyLock::new(|| Mutex::new(None));
 
 fn status_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("RED_GREEN_STATUS_DIR") {
@@ -64,6 +66,13 @@ fn read_snapshot() -> Vec<Value> {
             .sessions
             .clone(),
     );
+    if let Some(hub) = CONFIRM_HUB
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        hub.overlay_sessions(&mut sessions);
+    }
     sessions.sort_by(|a, b| {
         a["session_id"]
             .as_str()
@@ -797,13 +806,82 @@ fn main() {
             let initial_led_enabled = red_green::output::settings::load().led_enabled;
             reader_menu::install(app, initial_led_enabled)?;
 
-            let desktop = desktop_output::DesktopOutput::new(app.handle().clone());
-            std::thread::spawn(move || {
-                runtime::run_with_led(desktop, output_rx, initial_led_enabled, dbg_log)
-            });
-
             let dir = status_dir();
             std::fs::create_dir_all(&dir).ok();
+
+            let change_handle = app.handle().clone();
+            let confirm_hub = ConfirmHub::new(move || {
+                let _ = change_handle.emit("sessions-changed", read_snapshot());
+            });
+            match confirm_hub.start_listener(&dir) {
+                Ok(sock) => dbg_log(&format!("confirm hub listening at {}", sock.display())),
+                Err(e) => dbg_log(&format!("confirm hub listen failed: {e}")),
+            }
+            *CONFIRM_HUB.lock().unwrap_or_else(|e| e.into_inner()) = Some(confirm_hub.clone());
+
+            let desktop = desktop_output::DesktopOutput::new(app.handle().clone());
+            let hub_mode = confirm_hub.clone();
+            let hub_action = confirm_hub.clone();
+            std::thread::spawn(move || {
+                runtime::run_with_hooks(
+                    desktop,
+                    output_rx,
+                    initial_led_enabled,
+                    move |active| hub_mode.set_device_active(active),
+                    move |action: DeviceAction| {
+                        let hub = hub_action.clone();
+                        // 在独立线程执行终端聚焦与回调，绝不阻塞 Mosaico USB 授权循环。
+                        std::thread::spawn(move || {
+                            dbg_log(&format!(
+                                "mosaico action sid={} confirm_id={} decision={}",
+                                action.sid, action.confirm_id, action.decision
+                            ));
+                            match action.decision.as_str() {
+                                "allow" => {
+                                    hub.resolve(
+                                        &action.sid,
+                                        &action.confirm_id,
+                                        ConfirmReply::Allow,
+                                    );
+                                }
+                                "deny" => {
+                                    hub.resolve(
+                                        &action.sid,
+                                        &action.confirm_id,
+                                        ConfirmReply::Deny,
+                                    );
+                                }
+                                "focus" => {
+                                    let tty = hub.tty_for(&action.sid).or_else(|| {
+                                        read_snapshot().into_iter().find_map(|s| {
+                                            let src = s["source"].as_str().unwrap_or("claude");
+                                            let raw_id = s["session_id"].as_str().unwrap_or("");
+                                            if format!("{src}-{raw_id}") == action.sid {
+                                                s["tty"]
+                                                    .as_str()
+                                                    .filter(|t| !t.is_empty())
+                                                    .map(str::to_owned)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    });
+                                    hub.resolve(
+                                        &action.sid,
+                                        &action.confirm_id,
+                                        ConfirmReply::Passthrough,
+                                    );
+                                    if let Some(tty) = tty {
+                                        focus_terminal(tty);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        });
+                    },
+                    dbg_log,
+                )
+            });
 
             if std::env::var_os("RED_GREEN_DISABLE_CODEX").is_none() {
                 start_codex_observer(app.handle().clone());
@@ -871,7 +949,9 @@ fn main() {
                         let _ = heartbeat.emit("sessions-changed", snapshot);
                         let _ = heartbeat.emit("usage-changed", read_usage());
                     }
-                    let _ = heartbeat.emit("front-tick", frontmost_tty_impl());
+                    let front = frontmost_tty_impl();
+                    confirm_hub.on_foreground_tty(front.as_deref());
+                    let _ = heartbeat.emit("front-tick", front);
                 }
             });
             Ok(())

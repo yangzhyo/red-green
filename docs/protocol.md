@@ -208,3 +208,15 @@ Mac 将设备凭据的 SHA-256 摘要逐行保存在原有配对文件中，旧�
 `GET /kindle` 返回配对表单或当前会话列表。`GET /kindle/read/{key}` 返回一轮完整对话的 HTML，首次打开定位到最新一轮开头。正文里的链接可切换相邻轮次。启用脚本时，阅读页用 `X-Kindle-Since` 轮询同一地址。请求头 `X-Kindle-State` 携带页面已显示的会话状态。正文、状态及回复权限均无变化时返回 204。仅状态或权限变化时返回带有最新状态和回复入口的 JSON，客户端就地更新底栏。回看时可只请求更新状态，保留阅读位置。
 
 允许回复后，当前 Codex 与 Antigravity 会话提供 `/kindle/reply/{key}`。GET 返回输入表单，POST 携带该会话的一次性发送凭据。提交成功后返回 303，浏览器回到最新正文。配对、手动翻轮和提交回复均可在关闭脚本时使用。
+
+## ESP-Mosaico 待确认信息与设备端交互（#54）
+
+仅作用于 ESP-Mosaico，不改动桌面宠物与电纸书阅读页。当会话状态为 `awaiting` 时，各来源按以下方式附带结构化 `confirm` 对象（离开 `awaiting` 时清除，不把私密对话 `detail` 盲目外发给设备）：
+
+- **Claude Code**：
+  - `PermissionRequest` 钩子（`hooks/claude-permission.sh` → `claude-permission.mjs`，`timeout: 300`）经状态目录下私有 Unix Socket `.confirm.sock`（权限 `0600`）连接 Mac 端 `ConfirmHub`：Mosaico 未接管时立刻返回 `passthrough` 放回原生终端；Mosaico 接管中时携带精确 `tool_name` / `tool_input` 摘要以 `kind: "binary"` 下发，设备端允许/拒绝直接回写 `hookSpecificOutput.decision`；若用户手动切回该终端、在设备触发聚焦终端或 Mosaico 失联，`ConfirmHub` 立即放行回原生终端确认框。
+  - `Notification`（`elicitation_dialog` / `permission_prompt` / `agent_needs_input`）写入 `kind: "focus"` 的待确认摘要，支持在设备上查看消息并一键聚焦终端。
+- **Codex CLI**：当 `activeFlags` 含 `waitingOnApproval` / `waitingOnUserInput` 时，观察器只读查询 `thread/items/list` 提取正在进行中的 `commandExecution`、`fileChange`、`mcpToolCall`、`dynamicToolCall` 或 `agentMessage.questions` 生成 `kind: "focus"` 待确认卡片；保持只读观察边界，不抢占 TUI 审批写锁。
+- **Antigravity CLI**：`PreToolUse:ask_question` 采集问题与选项，`statusLine:confirm` / `reviewing` 从 `transcript_full.jsonl` 尾部提取最近 `PLANNER_RESPONSE.tool_calls` 生成 `kind: "focus"` 待确认卡片，并支持一键聚焦终端。
+
+Mosaico 协议 v1 保持向后兼容：`snapshot.sessions[]` 新增可选 `confirm` 对象（`id`、`kind`、`title`、`body`、`allow_label`、`deny_label`、`options`、`can_focus`）；设备上行新增 `{"type":"action","boot":...,"generation":...,"session":...,"confirm_id":...,"decision":"allow"|"deny"|"focus"|"select","option_index":...}`。Mac 端严格校验 `boot`、`generation`、`Mode::Device`、会话仍处于 `awaiting` 且 `confirm_id` 精确匹配，过期或重复提交一律静默丢弃。

@@ -10,6 +10,7 @@ import os from "node:os";
 
 const SETTINGS = path.join(os.homedir(), ".claude", "settings.json");
 const HOOK_SCRIPT = path.join(os.homedir(), ".claude", "hooks", "red-green-status.sh");
+const PERMISSION_SCRIPT = path.join(os.homedir(), ".claude", "hooks", "red-green-permission.sh");
 const USAGE_SCRIPT = path.join(os.homedir(), ".claude", "red-green-usage.sh");
 
 // Which events feed the pets, and which matcher (if any) filters them.
@@ -44,6 +45,16 @@ for (const [event, matcher] of Object.entries(EVENTS)) {
   );
   settings.hooks[event] = [...others, entry];
 }
+
+// PermissionRequest：仅在 ESP-Mosaico 接管时等待设备端确认，否则 < 5ms 透传回原生终端。
+const permEntry = {
+  hooks: [{ type: "command", command: PERMISSION_SCRIPT, timeout: 300 }],
+};
+const existingPerm = settings.hooks.PermissionRequest ?? [];
+const otherPerm = existingPerm.filter(
+  (e) => !(e.hooks ?? []).some((h) => h.command === PERMISSION_SCRIPT)
+);
+settings.hooks.PermissionRequest = [...otherPerm, permEntry];
 
 // The status line is the only outlet for account usage (see docs/protocol.md),
 // but it has a single slot: a status line the user already configured is left

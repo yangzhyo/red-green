@@ -1,10 +1,11 @@
 #pragma once
 
+#include "confirm_ctrl.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-// 灯语仅使用模块顶部 4 颗 WS2812（LED0..3）；按键下方 2 颗（LED4..5）预留给未来按键交互。
+// 顶部 4 颗（LED0..3）表达全局态势；按键区 2 颗（左 LED5 / 右 LED4）在待确认卡片时指示左右按键语义。
 #define RG_LED_COUNT 4U
 #define RG_LED_HW_COUNT 6U
 #define RG_LED_MAX_SESSIONS 32U
@@ -62,3 +63,6 @@ void rg_led_update_light(rg_led_state *s, uint8_t light_level);
 void rg_led_reset_light(rg_led_state *s);
 void rg_led_render(const rg_led_state *s, uint64_t now, bool screen_on,
                    rg_rgb out[RG_LED_COUNT]);
+void rg_led_render_pads(const rg_led_state *s, const rg_pad_led_hint *hint,
+                        uint64_t now, bool screen_on, rg_rgb *left_out,
+                        rg_rgb *right_out);

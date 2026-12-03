@@ -208,6 +208,35 @@ static void test_light_dimming_and_32_cap(void) {
   assert(s.global_state == RG_LED_ABORTED);
 }
 
+static void test_pad_leds_follow_confirm_kind_and_progress(void) {
+  rg_led_state s;
+  rg_led_init(&s);
+  rg_led_set_active(&s, true);
+
+  rg_pad_led_hint h = {.kind = RG_CONFIRM_FOCUS, .visible = true};
+  rg_rgb l, r;
+  // 仅聚焦卡片不点亮左右键灯
+  rg_led_render_pads(&s, &h, 1000, true, &l, &r);
+  assert(l.r == 0 && l.g == 0 && l.b == 0);
+  assert(r.r == 0 && r.g == 0 && r.b == 0);
+
+  // 二元确认：左橙红、右翡翠绿；按住进度增大时亮度提升
+  h.kind = RG_CONFIRM_BINARY;
+  rg_led_render_pads(&s, &h, 1000, true, &l, &r);
+  assert(l.r > l.g && r.g > r.r);
+  rg_rgb r_idle = r;
+  h.right_progress = 255;
+  rg_led_render_pads(&s, &h, 1000, true, &l, &r);
+  assert(r.g > r_idle.g);
+
+  // 熄屏或灯语开关关闭时熄灭
+  rg_led_render_pads(&s, &h, 1000, false, &l, &r);
+  assert(l.r == 0 && r.g == 0);
+  rg_led_set_enabled(&s, false);
+  rg_led_render_pads(&s, &h, 1000, true, &l, &r);
+  assert(l.r == 0 && r.g == 0);
+}
+
 int main(void) {
   assert(rg_led_parse_state("awaiting") == RG_LED_AWAITING);
   assert(rg_led_parse_state("aborted") == RG_LED_ABORTED);
@@ -221,6 +250,7 @@ int main(void) {
   test_low_priority_change_pulse_and_exit();
   test_idle_screen_off_and_switch();
   test_light_dimming_and_32_cap();
+  test_pad_leds_follow_confirm_kind_and_progress();
   puts("led_pattern_test: ok");
   return 0;
 }

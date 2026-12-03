@@ -1,10 +1,14 @@
 #include "ui.h"
 #include "assets.h"
 #include "bsp/display.h"
+#include "confirm_ctrl.h"
 #include "device.h"
 #include "health.h"
 #include "hero.h"
 #include "idle_screen.h"
+#ifdef ESP_PLATFORM
+#include "interact_hw.h"
+#endif
 #include "panel.h"
 #include "lvgl.h"
 #include "src/misc/cache/instance/lv_image_header_cache.h"
@@ -14,6 +18,16 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+
+#ifndef ESP_PLATFORM
+static inline void rg_interact_read_pads(bool *l, bool *r) {
+  if (l) *l = false;
+  if (r) *r = false;
+}
+static inline void rg_interact_set_pad_hint(const rg_pad_led_hint *h) {
+  (void)h;
+}
+#endif
 
 // 唯一写入者是 LVGL 任务或持有 BSP 显示锁的调用者。
 static cJSON *model;
@@ -45,6 +59,19 @@ static char usage_id[193];
 static uint64_t usage_since;
 static char focus_id[65];
 static int current_tile = -1;
+static rg_confirm_ctrl confirm_ctrl;
+static rg_ui_action pending_action;
+static atomic_bool action_ready;
+static lv_obj_t *confirm_panel, *cf_proj, *cf_count, *cf_back_btn, *cf_title,
+    *cf_prev_btn, *cf_next_btn, *cf_term_chip, *cf_scroll, *cf_body,
+    *cf_opt_btns[4], *cf_opt_labels[4], *cf_left_btn, *cf_left_fill,
+    *cf_left_label, *cf_right_btn, *cf_right_fill, *cf_right_label,
+    *cf_focus_btn, *cf_focus_label, *cf_hint;
+static char cf_rendered_id[65];
+static size_t cf_rendered_idx = (size_t)-1;
+static size_t cf_rendered_count = (size_t)-1;
+static uint8_t cf_rendered_opt = 255;
+static bool cf_rendered_submitting;
 extern const uint8_t font16_start[] asm("_binary_font16_bin_start");
 extern const uint8_t font16_end[] asm("_binary_font16_bin_end");
 extern const uint8_t font20_start[] asm("_binary_font20_bin_start");
@@ -139,6 +166,127 @@ static void small_text(lv_obj_t *o, const char *text) {
   if (lv_obj_get_style_text_font(o, 0) != font)
     lv_obj_set_style_text_font(o, font, 0);
   set_text(o, text);
+}
+static void sanitize_for_font(const lv_font_t *f, const char *src, char *dst,
+                              size_t cap) {
+  if (!cap)
+    return;
+  size_t out = 0;
+  const unsigned char *p = (const unsigned char *)(src ? src : "");
+  while (*p && out + 1 < cap) {
+    if (*p == '\n') {
+      dst[out++] = '\n';
+      p++;
+      continue;
+    }
+    const unsigned char *start = p;
+    uint32_t cp = *p++;
+    int n = 0;
+    if (cp >= 0xf0) {
+      cp &= 7;
+      n = 3;
+    } else if (cp >= 0xe0) {
+      cp &= 15;
+      n = 2;
+    } else if (cp >= 0xc0) {
+      cp &= 31;
+      n = 1;
+    }
+    bool ok = true;
+    while (n--) {
+      if (!*p || (*p & 0xc0) != 0x80) {
+        ok = false;
+        break;
+      }
+      cp = (cp << 6) | (*p++ & 63);
+    }
+    size_t len = (size_t)(p - start);
+    lv_font_glyph_dsc_t d = {0};
+    if (ok && lv_font_get_glyph_dsc(f, &d, cp, 0) && !d.is_placeholder) {
+      if (out + len >= cap)
+        break;
+      memcpy(dst + out, start, len);
+      out += len;
+    } else if (cp >= 0x20) {
+      dst[out++] = '?';
+    }
+  }
+  dst[out] = '\0';
+}
+static void emit_action(const char *decision, int opt_idx, uint8_t flash_mask) {
+  const rg_confirm_entry *cur = rg_confirm_current(&confirm_ctrl);
+  uint64_t now = rg_now();
+  if (!cur || !active || rg_confirm_is_submitting(&confirm_ctrl, now))
+    return;
+  if (atomic_load(&action_ready))
+    return;
+  snprintf(pending_action.session, sizeof(pending_action.session), "%s",
+           cur->session_id);
+  snprintf(pending_action.confirm_id, sizeof(pending_action.confirm_id), "%s",
+           cur->confirm_id);
+  snprintf(pending_action.decision, sizeof(pending_action.decision), "%s",
+           decision);
+  pending_action.option_index = opt_idx;
+  atomic_store(&action_ready, true);
+  rg_confirm_begin_submit(&confirm_ctrl, flash_mask, now);
+}
+static const cJSON *find_session_by_id(const char *id) {
+  const cJSON *p;
+  cJSON_ArrayForEach(p, sessions()) {
+    if (!strcmp(rg_string(p, "id"), id))
+      return p;
+  }
+  return NULL;
+}
+static void cf_on_back(lv_event_t *e) {
+  (void)e;
+  rg_confirm_dismiss(&confirm_ctrl);
+  last_text = 0;
+}
+static void cf_on_prev(lv_event_t *e) {
+  (void)e;
+  rg_confirm_prev(&confirm_ctrl);
+  cf_rendered_id[0] = '\0';
+}
+static void cf_on_next(lv_event_t *e) {
+  (void)e;
+  rg_confirm_next(&confirm_ctrl);
+  cf_rendered_id[0] = '\0';
+}
+static void cf_on_left(lv_event_t *e) {
+  (void)e;
+  const rg_confirm_entry *cur = rg_confirm_current(&confirm_ctrl);
+  if (!cur)
+    return;
+  if (cur->kind == RG_CONFIRM_BINARY)
+    emit_action("deny", -1, 1U);
+  else if (cur->kind == RG_CONFIRM_CHOICE)
+    rg_confirm_next_option(&confirm_ctrl);
+}
+static void cf_on_right(lv_event_t *e) {
+  (void)e;
+  const rg_confirm_entry *cur = rg_confirm_current(&confirm_ctrl);
+  if (!cur)
+    return;
+  if (cur->kind == RG_CONFIRM_BINARY)
+    emit_action("allow", -1, 2U);
+  else if (cur->kind == RG_CONFIRM_CHOICE)
+    emit_action("select", (int)confirm_ctrl.selected_option, 2U);
+}
+static void cf_on_focus(lv_event_t *e) {
+  (void)e;
+  emit_action("focus", -1, 3U);
+}
+static void cf_on_opt(lv_event_t *e) {
+  uint8_t idx = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
+  rg_confirm_select_option(&confirm_ctrl, idx);
+}
+static void on_footer_tap(lv_event_t *e) {
+  (void)e;
+  if (confirm_ctrl.count > 0) {
+    rg_confirm_open(&confirm_ctrl);
+    cf_rendered_id[0] = '\0';
+  }
 }
 static bool supported(const cJSON *j) {
   if (cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(j, "sessions")) > 32)
@@ -354,6 +502,139 @@ static void draw_usage(uint64_t now) {
       lv_obj_add_flag(tracks[i], LV_OBJ_FLAG_HIDDEN);
   }
 }
+static void draw_confirm(uint64_t now, const rg_pad_led_hint *hint) {
+  bool show = active && model && rg_confirm_is_visible(&confirm_ctrl);
+  if (!show) {
+    lv_obj_add_flag(confirm_panel, LV_OBJ_FLAG_HIDDEN);
+    return;
+  }
+  const rg_confirm_entry *cur = rg_confirm_current(&confirm_ctrl);
+  const cJSON *sess = cur ? find_session_by_id(cur->session_id) : NULL;
+  const cJSON *cf =
+      sess ? cJSON_GetObjectItemCaseSensitive(sess, "confirm") : NULL;
+  if (!cur || !sess || !cJSON_IsObject(cf)) {
+    lv_obj_add_flag(confirm_panel, LV_OBJ_FLAG_HIDDEN);
+    return;
+  }
+  lv_obj_remove_flag(confirm_panel, LV_OBJ_FLAG_HIDDEN);
+
+  bool submitting = rg_confirm_is_submitting(&confirm_ctrl, now);
+  int lw = (186 * (int)(hint ? hint->left_progress : 0)) / 255;
+  int rw = (186 * (int)(hint ? hint->right_progress : 0)) / 255;
+  lv_obj_set_width(cf_left_fill, lw);
+  lv_obj_set_width(cf_right_fill, rw);
+
+  bool dirty = strcmp(cf_rendered_id, cur->confirm_id) != 0 ||
+               cf_rendered_idx != confirm_ctrl.index ||
+               cf_rendered_count != confirm_ctrl.count ||
+               cf_rendered_opt != confirm_ctrl.selected_option ||
+               cf_rendered_submitting != submitting;
+  if (!dirty)
+    return;
+
+  snprintf(cf_rendered_id, sizeof(cf_rendered_id), "%s", cur->confirm_id);
+  cf_rendered_idx = confirm_ctrl.index;
+  cf_rendered_count = confirm_ctrl.count;
+  cf_rendered_opt = confirm_ctrl.selected_option;
+  cf_rendered_submitting = submitting;
+
+  char buf[540], raw[540];
+  snprintf(raw, sizeof(raw), "%s · %s", rg_string(sess, "name"),
+           source_label(rg_string(sess, "source")));
+  sanitize_for_font(font20, raw, buf, sizeof(buf));
+  small_text(cf_proj, buf);
+
+  if (confirm_ctrl.count > 1) {
+    snprintf(buf, sizeof(buf), "%zu/%zu", confirm_ctrl.index + 1,
+             confirm_ctrl.count);
+    lv_obj_remove_flag(cf_prev_btn, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(cf_next_btn, LV_OBJ_FLAG_HIDDEN);
+  } else {
+    buf[0] = '\0';
+    lv_obj_add_flag(cf_prev_btn, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(cf_next_btn, LV_OBJ_FLAG_HIDDEN);
+  }
+  small_text(cf_count, buf);
+
+  snprintf(raw, sizeof(raw), "待确认 · %s", rg_string(cf, "title"));
+  sanitize_for_font(font20, raw, buf, sizeof(buf));
+  set_text(cf_title, buf);
+
+  if (cur->kind != RG_CONFIRM_FOCUS && cur->can_focus)
+    lv_obj_remove_flag(cf_term_chip, LV_OBJ_FLAG_HIDDEN);
+  else
+    lv_obj_add_flag(cf_term_chip, LV_OBJ_FLAG_HIDDEN);
+
+  sanitize_for_font(font20, rg_string(cf, "body"), buf, sizeof(buf));
+  set_text(cf_body, buf);
+  lv_obj_scroll_to_y(cf_scroll, 0, LV_ANIM_OFF);
+
+  const cJSON *opts = cJSON_GetObjectItemCaseSensitive(cf, "options");
+  int opt_n =
+      cur->kind == RG_CONFIRM_CHOICE && cJSON_IsArray(opts) ? cJSON_GetArraySize(opts) : 0;
+  if (opt_n > 4)
+    opt_n = 4;
+  for (int i = 0; i < 4; i++) {
+    if (i < opt_n) {
+      const cJSON *o = cJSON_GetArrayItem(opts, i);
+      sanitize_for_font(font20, cJSON_IsString(o) ? o->valuestring : "", buf,
+                        sizeof(buf));
+      set_text(cf_opt_labels[i], buf);
+      bool sel = (uint8_t)i == confirm_ctrl.selected_option;
+      lv_obj_set_style_bg_color(cf_opt_btns[i],
+                                lv_color_hex(sel ? 0x164d7a : 0x222731), 0);
+      lv_obj_set_style_border_color(cf_opt_btns[i],
+                                    lv_color_hex(sel ? 0x54b2f1 : 0x383f4d), 0);
+      lv_obj_remove_flag(cf_opt_btns[i], LV_OBJ_FLAG_HIDDEN);
+    } else {
+      lv_obj_add_flag(cf_opt_btns[i], LV_OBJ_FLAG_HIDDEN);
+    }
+  }
+
+  lv_opa_t btn_opa = submitting ? LV_OPA_50 : LV_OPA_COVER;
+  if (cur->kind == RG_CONFIRM_BINARY || cur->kind == RG_CONFIRM_CHOICE) {
+    lv_obj_remove_flag(cf_left_btn, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(cf_right_btn, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(cf_focus_btn, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_opa(cf_left_btn, btn_opa, 0);
+    lv_obj_set_style_opa(cf_right_btn, btn_opa, 0);
+    if (cur->kind == RG_CONFIRM_BINARY) {
+      lv_obj_set_style_bg_color(cf_left_btn, lv_color_hex(0x7a2820), 0);
+      lv_obj_set_style_bg_color(cf_left_fill, lv_color_hex(0xf3896e), 0);
+      const char *dl = rg_string(cf, "deny_label");
+      const char *al = rg_string(cf, "allow_label");
+      sanitize_for_font(font20, *dl ? dl : "拒绝", buf, sizeof(buf));
+      set_text(cf_left_label, buf);
+      sanitize_for_font(font20, *al ? al : "允许", buf, sizeof(buf));
+      set_text(cf_right_label, buf);
+    } else {
+      lv_obj_set_style_bg_color(cf_left_btn, lv_color_hex(0x0b5286), 0);
+      lv_obj_set_style_bg_color(cf_left_fill, lv_color_hex(0x54b2f1), 0);
+      set_text(cf_left_label, "下一项");
+      set_text(cf_right_label, "确认");
+    }
+  } else {
+    lv_obj_add_flag(cf_left_btn, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(cf_right_btn, LV_OBJ_FLAG_HIDDEN);
+    if (cur->can_focus) {
+      lv_obj_remove_flag(cf_focus_btn, LV_OBJ_FLAG_HIDDEN);
+      lv_obj_set_style_opa(cf_focus_btn, btn_opa, 0);
+      set_text(cf_focus_label, "在电脑打开终端");
+    } else {
+      lv_obj_add_flag(cf_focus_btn, LV_OBJ_FLAG_HIDDEN);
+    }
+  }
+
+  if (submitting) {
+    small_text(cf_hint, "已发送，等待处理...");
+  } else if (cur->kind == RG_CONFIRM_BINARY) {
+    small_text(cf_hint, "点按按钮或按住下键 0.5 秒");
+  } else if (cur->kind == RG_CONFIRM_CHOICE) {
+    small_text(cf_hint, "点选选项或按住下键 0.5 秒");
+  } else {
+    small_text(cf_hint, cur->can_focus ? "请在电脑终端完成确认" : "请切回对应终端处理");
+  }
+}
 static void draw_frame(uint64_t now, bool force) {
   // 等待画面也周期刷新，健康取自真正结束的刷新回调。
   lv_obj_invalidate(screen);
@@ -418,10 +699,16 @@ static void draw_frame(uint64_t now, bool force) {
   for (size_t i = 0; i < schedule.count; i++)
     if (schedule.sessions[i].priority <= 2)
       pending++;
-  if (pending)
+  if (confirm_ctrl.count > 0) {
+    snprintf(text, sizeof(text), "%zu 个待确认 · 点此处理", confirm_ctrl.count);
+    lv_obj_set_style_text_color(footer, lv_color_hex(0xff677e), 0);
+  } else if (pending) {
     snprintf(text, sizeof(text), "%d 个待处理", pending);
-  else
+    lv_obj_set_style_text_color(footer, lv_color_hex(0xf5f6f8), 0);
+  } else {
     snprintf(text, sizeof(text), "所有会话正常");
+    lv_obj_set_style_text_color(footer, lv_color_hex(0xf5f6f8), 0);
+  }
   set_text(footer, text);
   snprintf(text, sizeof(text), "%s  %zu/%zu",
            source_label(rg_string(p, "source")),
@@ -449,12 +736,18 @@ static void refresh(lv_timer_t *timer) {
   atomic_store(&progressed, (uint32_t)now);
   if (atomic_load(&panel_failed))
     return;
+  bool pad_l = false, pad_r = false;
+  rg_interact_read_pads(&pad_l, &pad_r);
+  bool any_touch =
+      touched || lv_indev_get_state(input) == LV_INDEV_STATE_PRESSED ||
+      pad_l || pad_r;
   // PRESSED 捕获短点按；轮询当前状态覆盖持续按住（PRESSING 不转发给 indev）。
-  bool on = rg_idle_screen_update(&idle_screen, now, has_activity(),
-                                  touched || lv_indev_get_state(input) == LV_INDEV_STATE_PRESSED);
+  bool on = rg_idle_screen_update(&idle_screen, now, has_activity(), any_touch);
   touched = false;
   bool off = atomic_load(&dark);
   if (!on) {
+    rg_pad_led_hint off_hint = {0};
+    rg_interact_set_pad_hint(&off_hint);
     if (!off) {
       if (!rg_panel_set_on(false)) {
         atomic_store(&panel_failed, true);
@@ -467,9 +760,32 @@ static void refresh(lv_timer_t *timer) {
     }
     return;
   }
+  rg_pad_led_hint pad_hint = {0};
+  rg_pad_action pad_act =
+      rg_confirm_tick_pads(&confirm_ctrl, pad_l, pad_r, now, &pad_hint);
+  rg_interact_set_pad_hint(&pad_hint);
+  if (pad_act != RG_PAD_NONE) {
+    const rg_confirm_entry *cur = rg_confirm_current(&confirm_ctrl);
+    if (cur) {
+      if (pad_act == RG_PAD_BOTH && cur->can_focus) {
+        emit_action("focus", -1, 3U);
+      } else if (pad_act == RG_PAD_LEFT) {
+        if (cur->kind == RG_CONFIRM_BINARY)
+          emit_action("deny", -1, 1U);
+        else if (cur->kind == RG_CONFIRM_CHOICE)
+          rg_confirm_next_option(&confirm_ctrl);
+      } else if (pad_act == RG_PAD_RIGHT) {
+        if (cur->kind == RG_CONFIRM_BINARY)
+          emit_action("allow", -1, 2U);
+        else if (cur->kind == RG_CONFIRM_CHOICE)
+          emit_action("select", (int)confirm_ctrl.selected_option, 2U);
+      }
+    }
+  }
   if (off)
     lv_display_enable_invalidation(display, true);
   draw_frame(now, off);
+  draw_confirm(now, &pad_hint);
   if (off) {
     // 先写入最新的完整帧，再让面板发光，避免短暂出现熄屏前的旧状态。
     uint32_t previous = frames;
@@ -549,8 +865,10 @@ bool rg_ui_init(void) {
     states[i] = label(tiles[i], 8, 29, 151, font16);
     lv_obj_add_flag(tiles[i], LV_OBJ_FLAG_HIDDEN);
   }
-  footer = label(business, 65, 440, 179, font16);
-  footer_meta = label(business, 244, 440, 171, font16);
+  footer = label(business, 65, 440, 210, font16);
+  lv_obj_add_flag(footer, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(footer, on_footer_tap, LV_EVENT_CLICKED, NULL);
+  footer_meta = label(business, 275, 440, 140, font16);
   lv_obj_set_style_text_align(footer_meta, LV_TEXT_ALIGN_RIGHT, 0);
   usage_title = label(business, 24, 46, 360, font20);
   usage_page = label(business, 386, 48, 70, font16);
@@ -564,6 +882,119 @@ bool rg_ui_init(void) {
     fills[i] = box(tracks[i], 0, 0, 0, 7, 0x35b982);
     lv_obj_add_event_cb(tracks[i], dashed_track, LV_EVENT_DRAW_MAIN, (void *)(uintptr_t)i);
   }
+  rg_confirm_init(&confirm_ctrl);
+  confirm_panel = box(screen, 0, 0, 480, 480, 0x000000);
+  lv_obj_add_flag(confirm_panel, LV_OBJ_FLAG_HIDDEN);
+
+  cf_proj = label(confirm_panel, 65, 16, 200, font16);
+  cf_count = label(confirm_panel, 268, 16, 62, font16);
+  lv_obj_set_style_text_align(cf_count, LV_TEXT_ALIGN_RIGHT, 0);
+  lv_obj_set_style_text_color(cf_count, lv_color_hex(0xff677e), 0);
+
+  cf_back_btn = box(confirm_panel, 338, 10, 76, 30, 0x242933);
+  lv_obj_set_style_radius(cf_back_btn, 10, 0);
+  lv_obj_add_flag(cf_back_btn, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(cf_back_btn, cf_on_back, LV_EVENT_CLICKED, NULL);
+  lv_obj_t *back_lbl = label(cf_back_btn, 0, 3, 76, font16);
+  lv_obj_set_style_text_align(back_lbl, LV_TEXT_ALIGN_CENTER, 0);
+  small_text(back_lbl, "总览");
+
+  cf_prev_btn = box(confirm_panel, 24, 48, 36, 32, 0x242933);
+  lv_obj_set_style_radius(cf_prev_btn, 8, 0);
+  lv_obj_add_flag(cf_prev_btn, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(cf_prev_btn, cf_on_prev, LV_EVENT_CLICKED, NULL);
+  lv_obj_t *prev_lbl = label(cf_prev_btn, 0, 4, 36, font20);
+  lv_obj_set_style_text_align(prev_lbl, LV_TEXT_ALIGN_CENTER, 0);
+  set_text(prev_lbl, "<");
+
+  cf_title = label(confirm_panel, 66, 52, 272, font20);
+  lv_obj_set_style_text_color(cf_title, lv_color_hex(0xff677e), 0);
+
+  cf_term_chip = box(confirm_panel, 344, 48, 70, 32, 0x164d7a);
+  lv_obj_set_style_radius(cf_term_chip, 8, 0);
+  lv_obj_add_flag(cf_term_chip, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(cf_term_chip, cf_on_focus, LV_EVENT_CLICKED, NULL);
+  lv_obj_t *term_lbl = label(cf_term_chip, 0, 4, 70, font20);
+  lv_obj_set_style_text_align(term_lbl, LV_TEXT_ALIGN_CENTER, 0);
+  small_text(term_lbl, "终端");
+
+  cf_next_btn = box(confirm_panel, 420, 48, 36, 32, 0x242933);
+  lv_obj_set_style_radius(cf_next_btn, 8, 0);
+  lv_obj_add_flag(cf_next_btn, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(cf_next_btn, cf_on_next, LV_EVENT_CLICKED, NULL);
+  lv_obj_t *next_lbl = label(cf_next_btn, 0, 4, 36, font20);
+  lv_obj_set_style_text_align(next_lbl, LV_TEXT_ALIGN_CENTER, 0);
+  set_text(next_lbl, ">");
+
+  cf_scroll = lv_obj_create(confirm_panel);
+  lv_obj_remove_style_all(cf_scroll);
+  lv_obj_set_pos(cf_scroll, 24, 88);
+  lv_obj_set_size(cf_scroll, 432, 256);
+  lv_obj_set_style_bg_color(cf_scroll, lv_color_hex(0x14171d), 0);
+  lv_obj_set_style_bg_opa(cf_scroll, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_color(cf_scroll, lv_color_hex(0xbf2942), 0);
+  lv_obj_set_style_border_width(cf_scroll, 2, 0);
+  lv_obj_set_style_radius(cf_scroll, 12, 0);
+  lv_obj_set_style_pad_all(cf_scroll, 12, 0);
+  lv_obj_set_flex_flow(cf_scroll, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_row(cf_scroll, 8, 0);
+  lv_obj_set_scroll_dir(cf_scroll, LV_DIR_VER);
+
+  cf_body = lv_label_create(cf_scroll);
+  lv_obj_set_width(cf_body, 404);
+  lv_obj_set_style_text_font(cf_body, font20, 0);
+  lv_obj_set_style_text_color(cf_body, lv_color_hex(0xf5f6f8), 0);
+  lv_label_set_long_mode(cf_body, LV_LABEL_LONG_WRAP);
+  lv_label_set_text(cf_body, "");
+
+  for (int i = 0; i < 4; i++) {
+    cf_opt_btns[i] = lv_obj_create(cf_scroll);
+    lv_obj_remove_style_all(cf_opt_btns[i]);
+    lv_obj_set_size(cf_opt_btns[i], 404, 42);
+    lv_obj_set_style_bg_color(cf_opt_btns[i], lv_color_hex(0x222731), 0);
+    lv_obj_set_style_bg_opa(cf_opt_btns[i], LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(cf_opt_btns[i], lv_color_hex(0x383f4d), 0);
+    lv_obj_set_style_border_width(cf_opt_btns[i], 2, 0);
+    lv_obj_set_style_radius(cf_opt_btns[i], 8, 0);
+    lv_obj_set_style_pad_hor(cf_opt_btns[i], 10, 0);
+    lv_obj_set_style_pad_ver(cf_opt_btns[i], 8, 0);
+    lv_obj_remove_flag(cf_opt_btns[i], LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(cf_opt_btns[i], LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(cf_opt_btns[i], cf_on_opt, LV_EVENT_CLICKED,
+                        (void *)(uintptr_t)i);
+    cf_opt_labels[i] = label(cf_opt_btns[i], 0, 0, 380, font20);
+    lv_obj_add_flag(cf_opt_btns[i], LV_OBJ_FLAG_HIDDEN);
+  }
+
+  cf_left_btn = box(confirm_panel, 44, 356, 186, 64, 0x7a2820);
+  lv_obj_set_style_radius(cf_left_btn, 14, 0);
+  lv_obj_set_style_clip_corner(cf_left_btn, true, 0);
+  lv_obj_add_flag(cf_left_btn, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(cf_left_btn, cf_on_left, LV_EVENT_CLICKED, NULL);
+  cf_left_fill = box(cf_left_btn, 0, 0, 0, 64, 0xf3896e);
+  cf_left_label = label(cf_left_btn, 0, 20, 186, font20);
+  lv_obj_set_style_text_align(cf_left_label, LV_TEXT_ALIGN_CENTER, 0);
+
+  cf_right_btn = box(confirm_panel, 250, 356, 186, 64, 0x086646);
+  lv_obj_set_style_radius(cf_right_btn, 14, 0);
+  lv_obj_set_style_clip_corner(cf_right_btn, true, 0);
+  lv_obj_add_flag(cf_right_btn, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(cf_right_btn, cf_on_right, LV_EVENT_CLICKED, NULL);
+  cf_right_fill = box(cf_right_btn, 0, 0, 0, 64, 0x4bc695);
+  cf_right_label = label(cf_right_btn, 0, 20, 186, font20);
+  lv_obj_set_style_text_align(cf_right_label, LV_TEXT_ALIGN_CENTER, 0);
+
+  cf_focus_btn = box(confirm_panel, 56, 356, 368, 64, 0x086eb5);
+  lv_obj_set_style_radius(cf_focus_btn, 14, 0);
+  lv_obj_add_flag(cf_focus_btn, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(cf_focus_btn, cf_on_focus, LV_EVENT_CLICKED, NULL);
+  cf_focus_label = label(cf_focus_btn, 0, 20, 368, font20);
+  lv_obj_set_style_text_align(cf_focus_label, LV_TEXT_ALIGN_CENTER, 0);
+
+  cf_hint = label(confirm_panel, 65, 438, 350, font16);
+  lv_obj_set_style_text_align(cf_hint, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_text_color(cf_hint, lv_color_hex(0xacb2b9), 0);
+
   usage_since = rg_now();
   rg_idle_screen_init(&idle_screen, usage_since);
   lv_indev_add_event_cb(input, touch_event, LV_EVENT_PRESSED, NULL);
@@ -583,13 +1014,34 @@ bool rg_ui_apply(const cJSON *snapshot) {
     cJSON_Delete(model);
     model = copy;
     rg_session items[32] = {0};
-    size_t n = 0;
+    rg_confirm_entry citems[RG_CONFIRM_MAX_ITEMS] = {0};
+    size_t n = 0, cn = 0;
     const cJSON *p;
     cJSON_ArrayForEach(p, sessions()) {
       snprintf(items[n].id, sizeof(items[n].id), "%s", rg_string(p, "id"));
       items[n++].priority = priority(state_index(rg_string(p, "state")));
+      const cJSON *cf = cJSON_GetObjectItemCaseSensitive(p, "confirm");
+      if (!strcmp(rg_string(p, "state"), "awaiting") && cJSON_IsObject(cf) &&
+          cn < RG_CONFIRM_MAX_ITEMS) {
+        snprintf(citems[cn].session_id, sizeof(citems[cn].session_id), "%s",
+                 rg_string(p, "id"));
+        snprintf(citems[cn].confirm_id, sizeof(citems[cn].confirm_id), "%s",
+                 rg_string(cf, "id"));
+        const char *k = rg_string(cf, "kind");
+        citems[cn].kind = !strcmp(k, "binary")   ? RG_CONFIRM_BINARY
+                          : !strcmp(k, "choice") ? RG_CONFIRM_CHOICE
+                                                 : RG_CONFIRM_FOCUS;
+        const cJSON *opts = cJSON_GetObjectItemCaseSensitive(cf, "options");
+        int on = cJSON_IsArray(opts) ? cJSON_GetArraySize(opts) : 0;
+        citems[cn].option_count = (uint8_t)(on > 4 ? 4 : on);
+        const cJSON *cfocus = cJSON_GetObjectItemCaseSensitive(cf, "can_focus");
+        citems[cn].can_focus = !cJSON_IsBool(cfocus) || cJSON_IsTrue(cfocus);
+        cn++;
+      }
     }
     rg_schedule_update(&schedule, items, n, rg_now());
+    rg_confirm_apply(&confirm_ctrl, citems, cn, rg_now());
+    cf_rendered_id[0] = '\0';
     if (!n) {
       rg_hero_reset(&hero);
       focus_id[0] = 0;
@@ -619,7 +1071,13 @@ bool rg_ui_active(bool value) {
   active = value;
   if (!active) {
     rg_hero_reset(&hero);
+    rg_confirm_reset(&confirm_ctrl);
+    atomic_store(&action_ready, false);
+    cf_rendered_id[0] = '\0';
     focus_id[0] = 0;
+    lv_obj_add_flag(confirm_panel, LV_OBJ_FLAG_HIDDEN);
+    rg_pad_led_hint off_hint = {0};
+    rg_interact_set_pad_hint(&off_hint);
   }
   if (active && schedule.count) {
     lv_obj_remove_flag(business, LV_OBJ_FLAG_HIDDEN);
@@ -640,3 +1098,17 @@ bool rg_ui_healthy(uint32_t now) {
 }
 
 bool rg_ui_screen_on(void) { return !atomic_load(&dark); }
+
+bool rg_ui_pop_action(rg_ui_action *out) {
+  if (!out || !atomic_load(&action_ready))
+    return false;
+  if (!bsp_display_lock(20))
+    return false;
+  bool ok = atomic_load(&action_ready);
+  if (ok) {
+    *out = pending_action;
+    atomic_store(&action_ready, false);
+  }
+  bsp_display_unlock();
+  return ok;
+}

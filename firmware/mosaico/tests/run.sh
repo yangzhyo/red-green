@@ -23,5 +23,8 @@ cc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -fsanitize=address,undef
   "$build/cjson.o" "$root/tests/memory_sample_test.c" -lm -o "$build/memory-sample-test"
 "$build/memory-sample-test"
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g -I"$root/main" \
+  "$root/main/confirm_ctrl.c" "$root/tests/confirm_ctrl_test.c" -o "$build/confirm-ctrl-test"
+"$build/confirm-ctrl-test"
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g -I"$root/main" \
   "$root/main/led_pattern.c" "$root/tests/led_pattern_test.c" -o "$build/led-pattern-test"
 "$build/led-pattern-test"

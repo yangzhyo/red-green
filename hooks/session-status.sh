@@ -117,12 +117,32 @@ if [ -z "$project" ] || [ "$project" = "?" ]; then
 fi
 [ -z "$project" ] && project="?"
 
-jq -n \
-  --arg sid "$sid" --arg state "$state" --arg cwd "$cwd" \
-  --arg tty "$tty" --arg detail "$detail" --arg project "$project" \
-  --arg since "$now" --arg event "$event" \
-  '{session_id: $sid, state: $state, cwd: $cwd, project: $project,
-    tty: $tty, detail: $detail, since: $since, event: $event}' > "$file"
+if [ "$state" = "awaiting" ]; then
+  notif_type=$(jq -r '.notification_type // empty' <<<"$input")
+  confirm_title="待确认"
+  case "$notif_type" in
+    permission_prompt) confirm_title="权限确认" ;;
+    elicitation_dialog) confirm_title="弹窗提问" ;;
+    agent_needs_input) confirm_title="需要输入" ;;
+  esac
+  confirm_body="$detail"
+  [ -z "$confirm_body" ] && confirm_body="Claude Code 需要确认，请切回终端查看"
+  jq -n \
+    --arg sid "$sid" --arg state "$state" --arg cwd "$cwd" \
+    --arg tty "$tty" --arg detail "$detail" --arg project "$project" \
+    --arg since "$now" --arg event "$event" \
+    --arg cid "notif-${now}" --arg ctitle "$confirm_title" --arg cbody "$confirm_body" \
+    '{session_id: $sid, state: $state, cwd: $cwd, project: $project,
+      tty: $tty, detail: $detail, since: $since, event: $event,
+      confirm: {id: $cid, kind: "focus", title: $ctitle, body: $cbody, can_focus: ($tty != "")}}' > "$file"
+else
+  jq -n \
+    --arg sid "$sid" --arg state "$state" --arg cwd "$cwd" \
+    --arg tty "$tty" --arg detail "$detail" --arg project "$project" \
+    --arg since "$now" --arg event "$event" \
+    '{session_id: $sid, state: $state, cwd: $cwd, project: $project,
+      tty: $tty, detail: $detail, since: $since, event: $event}' > "$file"
+fi
 
 # 滚动事件日志：诊断"宠物状态与体感不符"时看事件序列
 log="$dir/.events.log"

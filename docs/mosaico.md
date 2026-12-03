@@ -238,3 +238,14 @@ python3 scripts/mosaico-simulator.py --serve
 - **Mac 菜单栏灯语开关**：顶部托盘菜单提供「Mosaico LED 灯语」勾选开关，默认开启，写入 `~/Library/Application Support/red-green/mosaico-settings.json`（权限 `0600`，缺失/损坏回退开启）；通过 `snapshot` 顶层可选布尔字段 `led_enabled`（缺省 `true`，协议 v1 与 `RG_RESOURCES` 不变）实时下发。关闭期间静默跟踪会话基线、不影响显示/叫声/授权，重新开启静默恢复当前态势不补发旧脉冲。
 - **固件实现与容量**：纯 C 逻辑层 `led_pattern.{h,c}` 纳入 `sh firmware/mosaico/tests/run.sh`（ASan/UBSan），硬件适配层 `interact_hw.{h,c}` 直接基于 `bsp/subboard.h` + 原生 `esp_driver_rmt` / `esp_adc` 运行在独立低优先级任务 `rg_interact`，不引入额外托管组件、不阻塞 LVGL/USB 锁与 2 秒看门狗。浏览器交互模拟器保存在 `app/prototypes/mosaico/interact-led.html`。
 - **2026-12-02 真机刷写与验收**：在 CoreBoard V1.2.1（MAC `1c2904d083b4`，板型 eFuse `0x0102`）挂接多功能交互模块实测验收，已合入 [主分支 PR #53](https://github.com/yangzhyo/red-green/pull/53)（提交 `69e1365`）。写前完整备份原 `8e1339b` 应用与前方保护区至本机 `mosaico-backups/20261202-153423-before-interact-led/`；最终刷入顶部 4 颗护眼版 `main_app`（**7,316,400 / 7,340,032 字节**，较基线增 4,336 字节，尚余 23,632 字节，SHA256 `a0a4f07073a746c79d57322c1fd13f5f75db301990a72296b9718838389d2465`，记录存于 `mosaico-backups/20261202-170542-interact-led-4top-soft/`），写后单会话三段 MD5 校验通过（`main_app` 一致，前方保护区 `a33c5372…3ecd2f123` 与后方资源区 `9dc89446…4f1e2381` 未变）。同步更新本机常驻 `red-green.app` 后，用户现场确认：顶部 4 颗灯语显示与色相节奏正常、按键下方 2 颗保持全灭预留、`3..8 / 255` 亮度柔和、顶部菜单栏「Mosaico LED 灯语」开关实时熄灭/恢复正常，首条内存样本内部 RAM 剩余 `219,155 B` 与旧版基本持平。
+
+## 待确认详情卡片与设备端交互（#54）
+
+当任一会话进入「待确认」且携带 `confirm` 负载时，ESP-Mosaico 自动切入全屏待确认卡片（保留右上「总览」入口与底栏点回入口，离开待确认后自动恢复 Metro 界面）：
+
+- **触摸屏交互（无扩展模块完整可用）**：顶部安全区显示项目名、来源与 `1/N` 切换；中间带玫红边框的滚动卡片展示具体待确认命令/路径/提问内容（超出设备字集的字符按字形表安全替换为 `?`，绝不因命令含生僻字或 emoji 触发设备回退）；底部按卡片类型呈现左「拒绝」/ 右「允许」+「终端」快捷按钮，或全宽「在电脑打开终端」按钮。
+- **多功能交互模块（`0x16`）联动**：
+  - 实机丝印核实原版模块 `TOUCH & KEY` 为双黑金电容触摸焊盘内嵌空置 MX 机械轴热插拔座，正放时左区上方为 `LED5`、右区上方为 `LED4`。固件基于 ESP-IDF 原生 `esp_driver_touch_sens` 实现硬件基线校准与滤波，**原版裸板手指触摸直用，后续插入 MX 机械轴亦无缝复用同一套逻辑**（插拔轴体前请断电，重新通电自动校准基线）。
+  - **左右对称按住 450 ms 防误碰（方案 A）**：仅在待确认卡片展示时启用左右触摸区，平时屏蔽；按住左/右黑金方格期间屏幕按钮填充进度条与 `LED5`/`LED4` 同步渐亮，满 450 ms 触发并短闪确认，中途松手取消；双区同按住 450 ms 一键在 Mac 聚焦该会话终端。左/右槽 180° 旋转自动校正物理左右映射。
+  - **顶部与按键灯分工**：`LED0–LED3` 维持全局态势灯语不变；`LED5`/`LED4` 仅在可操作待确认卡片时点亮（二元确认左橙红/右翡翠绿，多选左天蓝/右翡翠绿），无待确认或仅聚焦卡片时保持熄灭。
+- **固件容量优化**：`sdkconfig.defaults` 关闭未使用的 LVGL 内置 Montserrat 20/28 字体并启用 `CONFIG_COMPILER_OPTIMIZATION_SIZE=y`，完整包含 `esp_driver_touch_sens` 与待确认卡片后的 `red_green_mosaico.bin` 为 **7,141,200 / 7,340,032 字节**（尚余 **198,832 字节 / 194.2 KiB**）。

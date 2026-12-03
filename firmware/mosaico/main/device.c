@@ -17,7 +17,8 @@ uint64_t rg_number(const cJSON *obj, const char *key) {
              ? (uint64_t)v->valuedouble
              : 0;
 }
-static bool text(const cJSON *obj, const char *key, size_t max, bool empty) {
+static bool text_ex(const cJSON *obj, const char *key, size_t max, bool empty,
+                    bool allow_newline) {
   const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, key);
   if (!cJSON_IsString(v) || strlen(v->valuestring) > max ||
       (!empty && !v->valuestring[0]))
@@ -27,7 +28,7 @@ static bool text(const cJSON *obj, const char *key, size_t max, bool empty) {
     unsigned c = *p++, cp = c, min = 0;
     int count = 0;
     if (c < 0x80) {
-      if (c < 0x20 || c == 0x7f)
+      if ((c < 0x20 && !(allow_newline && c == '\n')) || c == 0x7f)
         return false;
       continue;
     }
@@ -52,6 +53,41 @@ static bool text(const cJSON *obj, const char *key, size_t max, bool empty) {
     }
     if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))
       return false;
+  }
+  return true;
+}
+static bool text(const cJSON *obj, const char *key, size_t max, bool empty) {
+  return text_ex(obj, key, max, empty, false);
+}
+static bool valid_confirm(const cJSON *c) {
+  if (!c || cJSON_IsNull(c))
+    return true;
+  if (!cJSON_IsObject(c))
+    return false;
+  if (!text(c, "id", 64, false) || !text(c, "title", 128, false) ||
+      !text_ex(c, "body", 512, false, true))
+    return false;
+  const char *kind = rg_string(c, "kind");
+  if (strcmp(kind, "binary") && strcmp(kind, "choice") && strcmp(kind, "focus"))
+    return false;
+  const cJSON *can_focus = cJSON_GetObjectItemCaseSensitive(c, "can_focus");
+  if (can_focus && !cJSON_IsBool(can_focus))
+    return false;
+  if (cJSON_GetObjectItemCaseSensitive(c, "allow_label") &&
+      !text(c, "allow_label", 32, false))
+    return false;
+  if (cJSON_GetObjectItemCaseSensitive(c, "deny_label") &&
+      !text(c, "deny_label", 32, false))
+    return false;
+  const cJSON *opts = cJSON_GetObjectItemCaseSensitive(c, "options");
+  if (opts) {
+    if (!cJSON_IsArray(opts) || cJSON_GetArraySize(opts) > 4)
+      return false;
+    const cJSON *o;
+    cJSON_ArrayForEach(o, opts) {
+      if (!cJSON_IsString(o) || strlen(o->valuestring) > 64)
+        return false;
+    }
   }
   return true;
 }
@@ -80,7 +116,8 @@ static bool valid_snapshot(const cJSON *s) {
   cJSON_ArrayForEach(p, pets) {
     if (!text(p, "id", 32, false) || !text(p, "name", 208, true) ||
         !is_source(rg_string(p, "source")) || !is_skin(rg_string(p, "skin")) ||
-        !is_state(rg_string(p, "state")))
+        !is_state(rg_string(p, "state")) ||
+        !valid_confirm(cJSON_GetObjectItemCaseSensitive(p, "confirm")))
       return false;
     for (const cJSON *q = p->next; q; q = q->next)
       if (!strcmp(rg_string(p, "id"), rg_string(q, "id")))
