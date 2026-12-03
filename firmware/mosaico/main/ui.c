@@ -68,6 +68,7 @@ static lv_obj_t *confirm_panel, *cf_proj, *cf_count, *cf_back_btn, *cf_title,
     *cf_left_label, *cf_right_btn, *cf_right_fill, *cf_right_label,
     *cf_focus_btn, *cf_focus_label, *cf_hint;
 static char cf_rendered_id[65];
+static char cf_scroll_id[65];
 static size_t cf_rendered_idx = (size_t)-1;
 static size_t cf_rendered_count = (size_t)-1;
 static uint8_t cf_rendered_opt = 255;
@@ -280,6 +281,19 @@ static void cf_on_focus(lv_event_t *e) {
 static void cf_on_opt(lv_event_t *e) {
   uint8_t idx = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
   rg_confirm_select_option(&confirm_ctrl, idx);
+}
+static void cf_on_gesture(lv_event_t *e) {
+  (void)e;
+  if (confirm_ctrl.count <= 1)
+    return;
+  lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
+  if (dir == LV_DIR_LEFT) {
+    rg_confirm_next(&confirm_ctrl);
+    cf_rendered_id[0] = '\0';
+  } else if (dir == LV_DIR_RIGHT) {
+    rg_confirm_prev(&confirm_ctrl);
+    cf_rendered_id[0] = '\0';
+  }
 }
 static void on_footer_tap(lv_event_t *e) {
   (void)e;
@@ -567,7 +581,10 @@ static void draw_confirm(uint64_t now, const rg_pad_led_hint *hint) {
 
   sanitize_for_font(font20, rg_string(cf, "body"), buf, sizeof(buf));
   set_text(cf_body, buf);
-  lv_obj_scroll_to_y(cf_scroll, 0, LV_ANIM_OFF);
+  if (strcmp(cf_scroll_id, cur->confirm_id) != 0) {
+    snprintf(cf_scroll_id, sizeof(cf_scroll_id), "%s", cur->confirm_id);
+    lv_obj_scroll_to_y(cf_scroll, 0, LV_ANIM_OFF);
+  }
 
   const cJSON *opts = cJSON_GetObjectItemCaseSensitive(cf, "options");
   int opt_n =
@@ -709,7 +726,7 @@ static void draw_frame(uint64_t now, bool force) {
     snprintf(text, sizeof(text), "所有会话正常");
     lv_obj_set_style_text_color(footer, lv_color_hex(0xf5f6f8), 0);
   }
-  set_text(footer, text);
+  small_text(footer, text);
   snprintf(text, sizeof(text), "%s  %zu/%zu",
            source_label(rg_string(p, "source")),
            hero_index + 1, schedule.count);
@@ -738,9 +755,9 @@ static void refresh(lv_timer_t *timer) {
     return;
   bool pad_l = false, pad_r = false;
   rg_interact_read_pads(&pad_l, &pad_r);
+  // 电容触摸区仅在待确认卡片展示时启用，平时与熄屏期间完全屏蔽，不参与熄屏唤醒。
   bool any_touch =
-      touched || lv_indev_get_state(input) == LV_INDEV_STATE_PRESSED ||
-      pad_l || pad_r;
+      touched || lv_indev_get_state(input) == LV_INDEV_STATE_PRESSED;
   // PRESSED 捕获短点按；轮询当前状态覆盖持续按住（PRESSING 不转发给 indev）。
   bool on = rg_idle_screen_update(&idle_screen, now, has_activity(), any_touch);
   touched = false;
@@ -885,6 +902,7 @@ bool rg_ui_init(void) {
   rg_confirm_init(&confirm_ctrl);
   confirm_panel = box(screen, 0, 0, 480, 480, 0x000000);
   lv_obj_add_flag(confirm_panel, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_add_event_cb(confirm_panel, cf_on_gesture, LV_EVENT_GESTURE, NULL);
 
   cf_proj = label(confirm_panel, 65, 16, 200, font16);
   cf_count = label(confirm_panel, 268, 16, 62, font16);
@@ -939,6 +957,7 @@ bool rg_ui_init(void) {
   lv_obj_set_flex_flow(cf_scroll, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_style_pad_row(cf_scroll, 8, 0);
   lv_obj_set_scroll_dir(cf_scroll, LV_DIR_VER);
+  lv_obj_add_flag(cf_scroll, LV_OBJ_FLAG_GESTURE_BUBBLE);
 
   cf_body = lv_label_create(cf_scroll);
   lv_obj_set_width(cf_body, 404);
@@ -1074,6 +1093,7 @@ bool rg_ui_active(bool value) {
     rg_confirm_reset(&confirm_ctrl);
     atomic_store(&action_ready, false);
     cf_rendered_id[0] = '\0';
+    cf_scroll_id[0] = '\0';
     focus_id[0] = 0;
     lv_obj_add_flag(confirm_panel, LV_OBJ_FLAG_HIDDEN);
     rg_pad_led_hint off_hint = {0};

@@ -31,7 +31,7 @@ static void test_auto_open_dismiss_and_reopen_on_new_id(void) {
   rg_confirm_apply(&c, &a, 1, 200);
   assert(!rg_confirm_is_visible(&c));
 
-  // 新待确认 ID 到来：自动切入卡片
+  // 新待确认 ID 到来：自动切入卡片，且直接跳到新到来的 c2 而非已收起的旧卡 c1
   rg_confirm_entry two[2] = {
       a,
       make_item("s2", "c2", RG_CONFIRM_FOCUS, 0, true),
@@ -39,6 +39,7 @@ static void test_auto_open_dismiss_and_reopen_on_new_id(void) {
   rg_confirm_apply(&c, two, 2, 300);
   assert(rg_confirm_is_visible(&c));
   assert(c.count == 2);
+  assert(!strcmp(rg_confirm_current(&c)->confirm_id, "c2"));
 
   // 全部离开待确认：自动退出
   rg_confirm_apply(&c, NULL, 0, 400);

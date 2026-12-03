@@ -17,17 +17,18 @@ const SOCKET_NAME: &str = ".confirm.sock";
 pub enum ConfirmReply {
     Allow,
     Deny,
+    Select(usize),
     Passthrough,
 }
 
 impl ConfirmReply {
     fn as_json(&self) -> Value {
-        let action = match self {
-            ConfirmReply::Allow => "allow",
-            ConfirmReply::Deny => "deny",
-            ConfirmReply::Passthrough => "passthrough",
-        };
-        json!({ "action": action })
+        match self {
+            ConfirmReply::Allow => json!({ "action": "allow" }),
+            ConfirmReply::Deny => json!({ "action": "deny" }),
+            ConfirmReply::Select(idx) => json!({ "action": "select", "option_index": idx }),
+            ConfirmReply::Passthrough => json!({ "action": "passthrough" }),
+        }
     }
 }
 

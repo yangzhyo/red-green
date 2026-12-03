@@ -56,12 +56,15 @@ void rg_confirm_apply(rg_confirm_ctrl *c, const rg_confirm_entry *items,
 
   // 检查是否出现了之前队列里没有的新 confirm_id（用于自动弹出待确认卡片）
   bool has_new_confirm = false;
+  size_t first_new_index = 0;
   for (size_t i = 0; i < count; i++) {
     if (find_by_confirm(c->items, c->count, items[i].confirm_id) < 0) {
       has_new_confirm = true;
+      first_new_index = i;
       break;
     }
   }
+  bool was_visible = c->card_visible;
 
   c->count = count;
   for (size_t i = 0; i < count; i++) {
@@ -103,8 +106,12 @@ void rg_confirm_apply(rg_confirm_ctrl *c, const rg_confirm_entry *items,
     c->submitting_id[0] = '\0';
   }
 
-  // 新待确认到来自动切入卡片；否则若用户未主动收起当前待确认，保持展开
+  // 新待确认到来自动切入卡片；若此前已收起旧卡，直接跳到新卡展示
   if (has_new_confirm) {
+    if (!was_visible) {
+      c->index = first_new_index;
+      c->selected_option = 0;
+    }
     c->card_visible = true;
     c->dismissed_id[0] = '\0';
   } else if (!c->card_visible) {

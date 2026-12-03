@@ -75,6 +75,7 @@ typedef struct {
   touch_channel_handle_t touch_right;
   int touch_left_id;
   int touch_right_id;
+  bool touch_enabled;
   bool touch_running;
   rg_rgb last_frame[RG_LED_HW_COUNT];
   bool frame_valid;
@@ -111,13 +112,17 @@ static bool IRAM_ATTR touch_on_inactive(touch_sensor_handle_t sens,
 }
 
 static void touch_stop(hw_ctx_t *hw) {
-  atomic_store_explicit(&s_pad_left, false, memory_order_relaxed);
-  atomic_store_explicit(&s_pad_right, false, memory_order_relaxed);
   if (hw->touch_running && hw->touch_ctrl) {
     (void)touch_sensor_stop_continuous_scanning(hw->touch_ctrl);
-    (void)touch_sensor_disable(hw->touch_ctrl);
     hw->touch_running = false;
   }
+  if (hw->touch_enabled && hw->touch_ctrl) {
+    (void)touch_sensor_disable(hw->touch_ctrl);
+    hw->touch_enabled = false;
+  }
+  // 必须先停止连续扫描与控制器，再清零按压状态，杜绝 ISR 竞态卡死按压态。
+  atomic_store_explicit(&s_pad_left, false, memory_order_relaxed);
+  atomic_store_explicit(&s_pad_right, false, memory_order_relaxed);
   if (hw->touch_left) {
     (void)touch_sensor_del_channel(hw->touch_left);
     hw->touch_left = NULL;
@@ -204,8 +209,13 @@ static void touch_start(hw_ctx_t *hw, bsp_subboard_slot_t slot) {
       .on_inactive = touch_on_inactive,
   };
   if (touch_sensor_register_callbacks(hw->touch_ctrl, &cbs, hw) != ESP_OK ||
-      touch_sensor_enable(hw->touch_ctrl) != ESP_OK ||
-      touch_sensor_start_continuous_scanning(hw->touch_ctrl) != ESP_OK) {
+      touch_sensor_enable(hw->touch_ctrl) != ESP_OK) {
+    ESP_LOGW(TAG, "触摸控制器使能失败，降级仅屏幕触摸");
+    touch_stop(hw);
+    return;
+  }
+  hw->touch_enabled = true;
+  if (touch_sensor_start_continuous_scanning(hw->touch_ctrl) != ESP_OK) {
     ESP_LOGW(TAG, "触摸连续扫描启动失败，降级仅屏幕触摸");
     touch_stop(hw);
     return;

@@ -372,6 +372,45 @@ export function nextSessionState({
   const reportedTitle = normalizeTitle(payload?.conversation_title);
   const title = reportedTitle || (sameConv ? prev?.title ?? "" : "");
 
+function safeConfirmId(prefix, nowIso) {
+  return `${prefix}-${String(nowIso || "").replace(/[^A-Za-z0-9_-]/g, "")}`;
+}
+
+function buildStatusAwaiting({
+  cid,
+  title,
+  prev,
+  prevState,
+  prevEvent,
+  prevDetail,
+  prevSince,
+  transcriptText,
+  nowIso,
+  eventName,
+  idPrefix,
+  fallbackTitle,
+  fallbackBody,
+}) {
+  const unchanged = prevState === "awaiting" && prevEvent === eventName;
+  const tool = extractLastPendingTool(transcriptText);
+  const confirmId =
+    unchanged && prev?.confirm?.id ? prev.confirm.id : safeConfirmId(idPrefix, nowIso);
+  const confirm = tool
+    ? { id: confirmId, kind: "focus", title: tool.title, body: tool.body }
+    : unchanged && prev?.confirm
+      ? prev.confirm
+      : { id: confirmId, kind: "focus", title: fallbackTitle, body: fallbackBody };
+  return {
+    conversation_id: cid,
+    title,
+    state: "awaiting",
+    detail: unchanged ? prevDetail : "",
+    confirm,
+    since: unchanged && prevSince ? prevSince : nowIso,
+    event: eventName,
+  };
+}
+
   if (kind === "pretool") {
     const toolName = String(payload?.toolCall?.name ?? "").toLowerCase();
     if (toolName !== "ask_question") return null;
@@ -389,7 +428,7 @@ export function nextSessionState({
       state: "awaiting",
       detail: sliceStart(firstQ, 300),
       confirm: {
-        id: `agy-ask-${nowIso}`,
+        id: safeConfirmId("agy-ask", nowIso),
         kind: "focus",
         title: "选择确认",
         body: sliceStart(confirmBody, 400),
@@ -451,52 +490,38 @@ export function nextSessionState({
   const agentState = String(payload?.agent_state ?? "idle").toLowerCase();
   const confirmPending = payload?.tool_confirmation_pending === true;
   if (confirmPending) {
-    const unchanged = prevState === "awaiting" && prevEvent === "statusLine:confirm";
-    const tool = extractLastPendingTool(transcriptText);
-    const confirmId = unchanged && prev?.confirm?.id ? prev.confirm.id : `agy-confirm-${nowIso}`;
-    const confirm = tool
-      ? { id: confirmId, kind: "focus", title: tool.title, body: tool.body }
-      : unchanged && prev?.confirm
-        ? prev.confirm
-        : {
-            id: confirmId,
-            kind: "focus",
-            title: "工具权限确认",
-            body: "Antigravity CLI 正在等待权限确认，请切回终端查看",
-          };
-    return {
-      conversation_id: cid,
+    return buildStatusAwaiting({
+      cid,
       title,
-      state: "awaiting",
-      detail: tool ? sliceStart(tool.body, 300) : unchanged ? prevDetail : "",
-      confirm,
-      since: unchanged && prevSince ? prevSince : nowIso,
-      event: "statusLine:confirm",
-    };
+      prev,
+      prevState,
+      prevEvent,
+      prevDetail,
+      prevSince,
+      transcriptText,
+      nowIso,
+      eventName: "statusLine:confirm",
+      idPrefix: "agy-confirm",
+      fallbackTitle: "工具权限确认",
+      fallbackBody: "Antigravity CLI 正在等待权限确认，请切回终端查看",
+    });
   }
   if (agentState === "reviewing") {
-    const unchanged = prevState === "awaiting" && prevEvent === "statusLine:reviewing";
-    const tool = extractLastPendingTool(transcriptText);
-    const confirmId = unchanged && prev?.confirm?.id ? prev.confirm.id : `agy-review-${nowIso}`;
-    const confirm = tool
-      ? { id: confirmId, kind: "focus", title: tool.title, body: tool.body }
-      : unchanged && prev?.confirm
-        ? prev.confirm
-        : {
-            id: confirmId,
-            kind: "focus",
-            title: "产物评审确认",
-            body: "Antigravity CLI 正在等待评审确认，请切回终端查看",
-          };
-    return {
-      conversation_id: cid,
+    return buildStatusAwaiting({
+      cid,
       title,
-      state: "awaiting",
-      detail: tool ? sliceStart(tool.body, 300) : unchanged ? prevDetail : "",
-      confirm,
-      since: unchanged && prevSince ? prevSince : nowIso,
-      event: "statusLine:reviewing",
-    };
+      prev,
+      prevState,
+      prevEvent,
+      prevDetail,
+      prevSince,
+      transcriptText,
+      nowIso,
+      eventName: "statusLine:reviewing",
+      idPrefix: "agy-review",
+      fallbackTitle: "产物评审确认",
+      fallbackBody: "Antigravity CLI 正在等待评审确认，请切回终端查看",
+    });
   }
   if (agentState === "error") {
     const unchanged = prevState === "aborted";

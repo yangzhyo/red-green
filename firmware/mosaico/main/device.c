@@ -17,13 +17,11 @@ uint64_t rg_number(const cJSON *obj, const char *key) {
              ? (uint64_t)v->valuedouble
              : 0;
 }
-static bool text_ex(const cJSON *obj, const char *key, size_t max, bool empty,
-                    bool allow_newline) {
-  const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, key);
-  if (!cJSON_IsString(v) || strlen(v->valuestring) > max ||
-      (!empty && !v->valuestring[0]))
+static bool valid_utf8_str(const char *s, size_t max, bool empty,
+                           bool allow_newline) {
+  if (!s || strlen(s) > max || (!empty && !s[0]))
     return false;
-  const unsigned char *p = (const unsigned char *)v->valuestring;
+  const unsigned char *p = (const unsigned char *)s;
   while (*p) {
     unsigned c = *p++, cp = c, min = 0;
     int count = 0;
@@ -56,6 +54,12 @@ static bool text_ex(const cJSON *obj, const char *key, size_t max, bool empty,
   }
   return true;
 }
+static bool text_ex(const cJSON *obj, const char *key, size_t max, bool empty,
+                    bool allow_newline) {
+  const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, key);
+  return cJSON_IsString(v) &&
+         valid_utf8_str(v->valuestring, max, empty, allow_newline);
+}
 static bool text(const cJSON *obj, const char *key, size_t max, bool empty) {
   return text_ex(obj, key, max, empty, false);
 }
@@ -85,7 +89,7 @@ static bool valid_confirm(const cJSON *c) {
       return false;
     const cJSON *o;
     cJSON_ArrayForEach(o, opts) {
-      if (!cJSON_IsString(o) || strlen(o->valuestring) > 64)
+      if (!cJSON_IsString(o) || !valid_utf8_str(o->valuestring, 64, false, false))
         return false;
     }
   }

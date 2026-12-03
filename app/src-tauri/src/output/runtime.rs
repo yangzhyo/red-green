@@ -1,5 +1,5 @@
 use super::coordinator::{Coordinator, Decision, Mode};
-use super::model::{opaque_id, Call, DeviceAction, OutputSnapshot};
+use super::model::{normalize_confirm_id, opaque_id, Call, DeviceAction, OutputSnapshot};
 use serde_json::json;
 use serde_json::Value;
 use std::sync::{
@@ -271,7 +271,8 @@ impl<D: Desktop> Engine<D> {
                     .find(|p| opaque_id(&p.sid) == session_opaque)
                 {
                     let live_state = pet.model["state"].as_str().unwrap_or("");
-                    let live_id = pet.model["confirm"]["id"].as_str().unwrap_or("");
+                    let live_id =
+                        normalize_confirm_id(pet.model["confirm"]["id"].as_str().unwrap_or(""));
                     if live_state == "awaiting" && !live_id.is_empty() && live_id == confirm_id {
                         self.actions.push(DeviceAction {
                             sid: pet.sid.clone(),
@@ -811,5 +812,30 @@ mod tests {
         )
         .unwrap();
         assert!(e.take_actions().is_empty());
+
+        // 含 '.' 的 Antigravity ISO 时间戳 ID 或超长 Codex ID 经 wire 清洗后，回传 action 仍精确匹配
+        let mut s2 = snapshot("antigravity-pid-7");
+        s2.pets[0].model["state"] = json!("awaiting");
+        s2.pets[0].model["confirm"] = json!({
+            "id": format!("agy-confirm-2026-12-03T12:00:00.123Z-{}", "x".repeat(60)),
+            "kind": "focus",
+            "title": "执行命令",
+            "body": "ls"
+        });
+        let wire = e.submit(s2, vec![], 3150, 3150).unwrap();
+        let sent_id = wire[0]["sessions"][0]["confirm"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let agy_opaque = opaque_id("antigravity-pid-7");
+        e.message(
+            json!({"type":"action","boot":"boot1","generation":g,"session":agy_opaque,"confirm_id":sent_id,"decision":"focus"}),
+            3160,
+        )
+        .unwrap();
+        let acts = e.take_actions();
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0].sid, "antigravity-pid-7");
+        assert_eq!(acts[0].decision, "focus");
     }
 }

@@ -183,14 +183,16 @@ fn sanitize_text(raw: &str, max_bytes: usize, allow_newline: bool) -> String {
         trimmed.to_owned()
     }
 }
+pub fn normalize_confirm_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_' || *ch == ':')
+        .take(64)
+        .collect()
+}
 fn project_confirm(model: &Value) -> Option<Value> {
     let c = model.get("confirm")?.as_object()?;
     let raw_id = c.get("id").and_then(Value::as_str).unwrap_or("");
-    let id: String = raw_id
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_' || *ch == ':')
-        .take(64)
-        .collect();
+    let id = normalize_confirm_id(raw_id);
     if id.is_empty() {
         return None;
     }

@@ -851,6 +851,15 @@ fn main() {
                                         ConfirmReply::Deny,
                                     );
                                 }
+                                "select" => {
+                                    if let Some(idx) = action.option_index {
+                                        hub.resolve(
+                                            &action.sid,
+                                            &action.confirm_id,
+                                            ConfirmReply::Select(idx),
+                                        );
+                                    }
+                                }
                                 "focus" => {
                                     let tty = hub.tty_for(&action.sid).or_else(|| {
                                         read_snapshot().into_iter().find_map(|s| {
