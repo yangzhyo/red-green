@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import net from "node:net";
 import {
   extractLastAssistantText,
   extractLastPendingTool,
@@ -14,6 +15,12 @@ import {
   opaqueAccountId,
   resolveTranscriptPath,
 } from "../../hooks/antigravity-state.mjs";
+import {
+  formatAntigravityPermissionOutput,
+  handleAntigravityPermission,
+  shouldBridgeAntigravityTool,
+  summarizeAntigravityCommand,
+} from "../../hooks/antigravity-permission.mjs";
 import { mergeAntigravitySettings } from "../../scripts/merge-antigravity-settings.mjs";
 
 function makeTempDir(prefix) {
@@ -296,7 +303,11 @@ test("mergeAntigravitySettings 幂等合并、备份、保留自定义 statusLin
     assert.equal(savedSettings.statusLine.stack_with_default, true);
     const savedHooks = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
     assert.ok(savedHooks["user-linter"]);
+    assert.equal(savedHooks["red-green"].PreToolUse.length, 2);
     assert.equal(savedHooks["red-green"].PreToolUse[0].matcher, "ask_question");
+    assert.equal(savedHooks["red-green"].PreToolUse[1].matcher, "run_command");
+    assert.equal(savedHooks["red-green"].PreToolUse[1].hooks[0].timeout, 300);
+    assert.match(savedHooks["red-green"].PreToolUse[1].hooks[0].command, /red-green-permission\.sh$/);
     assert.equal(savedHooks["red-green"].Stop.length, 1);
 
     // 幂等重跑不再改动也不再产生多余备份
@@ -383,4 +394,131 @@ test("extractLastPendingTool and awaiting transitions attach confirm details", (
   assert.equal(s2.confirm.title, "选择确认");
   assert.match(s2.confirm.body, /用哪个方案/);
   assert.match(s2.confirm.body, /1\. 方案 A/);
+});
+
+test("antigravity-permission 仅桥接 CLI 的 BypassSandbox run_command，并正确映射 allow/deny/passthrough", async () => {
+  const cliTranscript = "/Users/u/.gemini/antigravity-cli/brain/cid-1/.system_generated/logs/transcript_full.jsonl";
+  assert.equal(
+    shouldBridgeAntigravityTool({
+      transcriptPath: cliTranscript,
+      toolCall: { name: "run_command", args: { CommandLine: "gh pr merge 55", BypassSandbox: true } },
+    }),
+    true
+  );
+  // 沙箱内命令、非 run_command 或非 CLI 路径一律不拦截
+  assert.equal(
+    shouldBridgeAntigravityTool({
+      transcriptPath: cliTranscript,
+      toolCall: { name: "run_command", args: { CommandLine: "git status", BypassSandbox: false } },
+    }),
+    false
+  );
+  assert.equal(
+    shouldBridgeAntigravityTool({
+      transcriptPath: "/Users/u/.gemini/antigravity/brain/cid-1/transcript.jsonl",
+      toolCall: { name: "run_command", args: { CommandLine: "gh pr merge 55", BypassSandbox: true } },
+    }),
+    false
+  );
+  assert.equal(
+    shouldBridgeAntigravityTool({
+      transcriptPath: cliTranscript,
+      toolCall: { name: "edit_file", args: { Path: "/tmp/a.txt" } },
+    }),
+    false
+  );
+
+  const summary = summarizeAntigravityCommand({
+    toolCall: { name: "run_command", args: { CommandLine: "gh pr merge 55", toolSummary: "Squash merge PR #55" } },
+  });
+  assert.equal(summary.title, "执行命令");
+  assert.equal(summary.body, "gh pr merge 55\nSquash merge PR #55");
+
+  assert.deepEqual(JSON.parse(formatAntigravityPermissionOutput("allow")), { decision: "auto_approve" });
+  assert.equal(JSON.parse(formatAntigravityPermissionOutput("deny")).decision, "deny");
+  assert.deepEqual(JSON.parse(formatAntigravityPermissionOutput("passthrough")), { decision: "allow" });
+
+  // 完整 Unix Socket 端到端测试（含子代理 rootConversationId 归属与无会话文件透传）
+  const dir = makeTempDir("rg-agy-perm-");
+  const sockPath = path.join(dir, ".confirm.sock");
+  let nextReply = "allow";
+  const received = [];
+  const server = net.createServer((conn) => {
+    let buf = "";
+    conn.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      const nl = buf.indexOf("\n");
+      if (nl >= 0) {
+        received.push(JSON.parse(buf.slice(0, nl)));
+        conn.end(`${JSON.stringify({ action: nextReply })}\n`);
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(sockPath, resolve));
+  try {
+    const cid = "33333333-3333-4333-8333-333333333333";
+    fs.writeFileSync(
+      path.join(dir, "antigravity-pid-7788.json"),
+      JSON.stringify({
+        session_id: "pid-7788",
+        source: "antigravity",
+        pid: 7788,
+        conversation_id: cid,
+        project: "red-green",
+        tty: "/dev/ttys004",
+        cwd: "/tmp/red-green",
+        state: "running",
+      })
+    );
+
+    const payload = {
+      conversationId: "subagent-9999",
+      rootConversationId: cid,
+      transcriptPath: cliTranscript,
+      cwd: "/tmp/red-green",
+      toolCall: {
+        name: "run_command",
+        args: { CommandLine: "git push origin main", BypassSandbox: true, toolSummary: "Push branch" },
+      },
+    };
+
+    nextReply = "allow";
+    const outAllow = await handleAntigravityPermission(payload, {
+      dir,
+      sockPath,
+      processContext: { agyPid: null, tty: "" },
+    });
+    assert.deepEqual(JSON.parse(outAllow), { decision: "auto_approve" });
+    assert.equal(received[0].source, "antigravity");
+    assert.equal(received[0].session_id, "pid-7788");
+    assert.equal(received[0].tty, "/dev/ttys004");
+    assert.equal(received[0].project, "red-green");
+
+    nextReply = "deny";
+    const outDeny = await handleAntigravityPermission(payload, {
+      dir,
+      sockPath,
+      processContext: { agyPid: 7788, tty: "/dev/ttys004" },
+    });
+    assert.equal(JSON.parse(outDeny).decision, "deny");
+
+    nextReply = "passthrough";
+    const outPass = await handleAntigravityPermission(payload, {
+      dir,
+      sockPath,
+      processContext: { agyPid: 7788, tty: "/dev/ttys004" },
+    });
+    assert.deepEqual(JSON.parse(outPass), { decision: "allow" });
+
+    // 未追踪的 headless -p 会话不连接 socket，直接中性透传
+    const outHeadless = await handleAntigravityPermission(
+      { ...payload, conversationId: "headless-abc", rootConversationId: "headless-abc" },
+      { dir, sockPath, processContext: { agyPid: null, tty: "" } }
+    );
+    assert.deepEqual(JSON.parse(outHeadless), { decision: "allow" });
+    assert.equal(received.length, 3);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

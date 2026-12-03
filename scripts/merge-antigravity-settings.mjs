@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 将 red-green 的 Antigravity CLI 配置幂等合并进：
 // 1. ~/.gemini/antigravity-cli/settings.json（statusLine 优先，stack_with_default: true；被占时回退 title）
-// 2. ~/.gemini/config/hooks.json（仅登记 red-green 的 Stop 与 ask_question 钩子）
+// 2. ~/.gemini/config/hooks.json（登记 red-green 的 Stop、ask_question 与 run_command 权限桥接钩子）
 // 修改前生成带时间戳的备份；拒绝修改符号链接或非法 JSON。
 
 import fs from "node:fs";
@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 const DEFAULT_SETTINGS = path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
 const DEFAULT_HOOKS = path.join(os.homedir(), ".gemini", "config", "hooks.json");
 const DEFAULT_SCRIPT = "~/.gemini/antigravity-cli/red-green-status.sh";
+const DEFAULT_PERMISSION_SCRIPT = "~/.gemini/antigravity-cli/red-green-permission.sh";
 
 function isOurs(command, scriptPath) {
   if (typeof command !== "string") return false;
@@ -74,6 +75,7 @@ export function mergeAntigravitySettings({
   settingsPath = DEFAULT_SETTINGS,
   hooksPath = DEFAULT_HOOKS,
   scriptPath = DEFAULT_SCRIPT,
+  permissionScriptPath = DEFAULT_PERMISSION_SCRIPT,
   stamp = new Date().toISOString().replace(/[:.]/g, "-"),
 } = {}) {
   const settingsInfo = readJsonObject(settingsPath, "Antigravity CLI settings.json");
@@ -120,6 +122,16 @@ export function mergeAntigravitySettings({
             type: "command",
             command: `${scriptPath} hook pretool`,
             timeout: 5,
+          },
+        ],
+      },
+      {
+        matcher: "run_command",
+        hooks: [
+          {
+            type: "command",
+            command: permissionScriptPath,
+            timeout: 300,
           },
         ],
       },
@@ -172,7 +184,7 @@ if (isMain) {
       console.log(`请将自定义 statusLine 脚本收到的 stdin JSON 同步转发给：${DEFAULT_SCRIPT} statusline`);
     }
     if (result.settingsBackup) console.log(`settings.json 备份：${result.settingsBackup}`);
-    console.log(`已合并 Antigravity CLI 钩子（仅 Stop 与 ask_question，按 antigravity-cli 过滤）：${result.hooksPath}`);
+    console.log(`已合并 Antigravity CLI 钩子（Stop、ask_question 与 run_command 权限桥接，按 antigravity-cli 过滤）：${result.hooksPath}`);
     if (result.hooksBackup) console.log(`hooks.json 备份：${result.hooksBackup}`);
   } catch (e) {
     console.error(`Antigravity CLI 接入配置失败：${e.message}`);

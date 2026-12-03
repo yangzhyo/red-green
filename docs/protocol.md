@@ -152,10 +152,10 @@ Claude 的会话文件由 hooks 写，用量文件由 status line 脚本写，ap
 
 ## Antigravity CLI 接入
 
-安装脚本（`scripts/install-antigravity.sh`）将 `hooks/antigravity.sh` 链接为 `~/.gemini/antigravity-cli/red-green-status.sh`，并幂等写入：
+安装脚本（`scripts/install-antigravity.sh`）将 `hooks/antigravity.sh` 链接为 `~/.gemini/antigravity-cli/red-green-status.sh`、将 `hooks/antigravity-permission.sh` 链接为 `~/.gemini/antigravity-cli/red-green-permission.sh`，并幂等写入：
 
 - `~/.gemini/antigravity-cli/settings.json`：优先配置 `statusLine`（`stack_with_default: true`，脚本零输出以保留内置底栏）；已有自定义 `statusLine` 时回退到零输出 `title` 槽位；两槽均被占用时不覆盖，提示在自定义脚本中转发 stdin。
-- `~/.gemini/config/hooks.json`：写入独立 `"red-green"` 条目，仅订阅 `Stop` 与 `matcher: "ask_question"` 的 `PreToolUse` / `PostToolUse`。脚本严格按 `/.gemini/antigravity-cli/` 路径过滤，忽略 Antigravity App、IDE 及无交互终端的 `agy -p` 运行。
+- `~/.gemini/config/hooks.json`：写入独立 `"red-green"` 条目，订阅 `Stop`、`matcher: "ask_question"` 的 `PreToolUse` / `PostToolUse` 以及 `matcher: "run_command"` 的 `PreToolUse` 权限桥接（`timeout: 300`）。脚本严格按 `/.gemini/antigravity-cli/` 路径过滤，忽略 Antigravity App、IDE 及无交互终端的 `agy -p` 运行。
 
 基线为 Antigravity CLI 1.5.18。交互式 `agy` 会话以进程身份写入 `~/.claude/session-status/antigravity-pid-<pid>.json`（`source: "antigravity"`、`session_id: "pid-<pid>"`，附 `pid`、`conversation_id`、`title`、`tty`、`project` 等字段）；项目名首次写入即按 Git 根目录锚定。app 侧保持只读，在读取快照与 1.5 秒心跳中通过一次批量 `ps` 校验 `pid` 仍为对应 `tty` 上存活的 `agy` 进程；进程退出后宠物在 1.5 秒内离场。隔离验证注入的不带 `pid` 假文件或设置 `RED_GREEN_DISABLE_ANTIGRAVITY_PID_CHECK=1` 时跳过进程复核。
 
@@ -217,6 +217,8 @@ Mac 将设备凭据的 SHA-256 摘要逐行保存在原有配对文件中，旧�
   - `PermissionRequest` 钩子（`hooks/claude-permission.sh` → `claude-permission.mjs`，`timeout: 300`）经状态目录下私有 Unix Socket `.confirm.sock`（权限 `0600`）连接 Mac 端 `ConfirmHub`：Mosaico 未接管时立刻返回 `passthrough` 放回原生终端；Mosaico 接管中时携带精确 `tool_name` / `tool_input` 摘要以 `kind: "binary"` 下发，设备端允许/拒绝直接回写 `hookSpecificOutput.decision`；若用户手动切回该终端、在设备触发聚焦终端或 Mosaico 失联，`ConfirmHub` 立即放行回原生终端确认框。
   - `Notification`（`elicitation_dialog` / `permission_prompt` / `agent_needs_input`）写入 `kind: "focus"` 的待确认摘要，支持在设备上查看消息并一键聚焦终端。
 - **Codex CLI**：当 `activeFlags` 含 `waitingOnApproval` / `waitingOnUserInput` 时，观察器只读查询 `thread/items/list` 提取正在进行中的 `commandExecution`、`fileChange`、`mcpToolCall`、`dynamicToolCall` 或 `agentMessage.questions` 生成 `kind: "focus"` 待确认卡片；保持只读观察边界，不抢占 TUI 审批写锁。
-- **Antigravity CLI**：`PreToolUse:ask_question` 采集问题与选项，`statusLine:confirm` / `reviewing` 从 `transcript_full.jsonl` 尾部提取最近 `PLANNER_RESPONSE.tool_calls` 生成 `kind: "focus"` 待确认卡片，并支持一键聚焦终端。
+- **Antigravity CLI**：
+  - `PreToolUse:run_command` 权限桥接钩子（`hooks/antigravity-permission.sh` → `antigravity-permission.mjs`，`timeout: 300`）：仅对已追踪交互会话中 `BypassSandbox === true` 的出沙箱命令经 `.confirm.sock` 桥接到 `ConfirmHub`，以 `kind: "binary"` 下发「拒绝 / 允许」+「终端」卡片；设备点「允许」回传 `{"decision":"auto_approve"}` 直接放行本次执行，点「拒绝」回传 `{"decision":"deny"}` 拦截，点「终端」/ 切回终端 / 断连 / 沙箱内命令 / 非 CLI 则回传中性 `{"decision":"allow"}` 零打扰透传回原生审批（含终端 4 选项「始终允许」菜单，见 #57）。
+  - `PreToolUse:ask_question` 采集问题与选项，`statusLine:confirm` / `reviewing` 从 `transcript_full.jsonl` 尾部提取最近 `PLANNER_RESPONSE.tool_calls` 生成 `kind: "focus"` 待确认卡片，并支持一键聚焦终端。
 
 Mosaico 协议 v1 保持向后兼容：`snapshot.sessions[]` 新增可选 `confirm` 对象（`id`、`kind`、`title`、`body`、`allow_label`、`deny_label`、`options`、`can_focus`）；设备上行新增 `{"type":"action","boot":...,"generation":...,"session":...,"confirm_id":...,"decision":"allow"|"deny"|"focus"|"select","option_index":...}`。Mac 端严格校验 `boot`、`generation`、`Mode::Device`、会话仍处于 `awaiting` 且 `confirm_id` 精确匹配，过期或重复提交一律静默丢弃。

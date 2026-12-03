@@ -8,8 +8,9 @@ command -v node >/dev/null || { echo '请先安装 Node.js。' >&2; exit 1; }
 
 agy --version
 mkdir -p "$HOME/.gemini/antigravity-cli" "$HOME/.gemini/config" "$HOME/.claude/session-status"
-chmod +x "$repo/hooks/antigravity.sh" "$repo/hooks/antigravity-state.mjs"
+chmod +x "$repo/hooks/antigravity.sh" "$repo/hooks/antigravity-state.mjs" "$repo/hooks/antigravity-permission.sh" "$repo/hooks/antigravity-permission.mjs"
 ln -sf "$repo/hooks/antigravity.sh" "$HOME/.gemini/antigravity-cli/red-green-status.sh"
+ln -sf "$repo/hooks/antigravity-permission.sh" "$HOME/.gemini/antigravity-cli/red-green-permission.sh"
 
 node "$repo/scripts/merge-antigravity-settings.mjs"
 

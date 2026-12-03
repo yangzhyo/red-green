@@ -612,11 +612,11 @@ function buildStatusAwaiting({
   };
 }
 
-function statusDir() {
+export function statusDir() {
   return process.env.RED_GREEN_STATUS_DIR || path.join(os.homedir(), ".claude", "session-status");
 }
 
-function discoverProcessContext() {
+export function discoverProcessContext() {
   const envPid = process.env.RED_GREEN_AGY_PID ? Number(process.env.RED_GREEN_AGY_PID) : null;
   const envTty = process.env.RED_GREEN_AGY_TTY ?? null;
   if (envPid && Number.isInteger(envPid) && envPid > 0) {
@@ -810,7 +810,7 @@ function pruneDeadSessions(dir, currentPid, activeCid) {
   }
 }
 
-function findSessionFileByConversation(dir, cid) {
+export function findSessionFileByConversation(dir, cid) {
   if (!validConversationId(cid)) return null;
   let entries;
   try {
