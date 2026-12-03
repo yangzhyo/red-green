@@ -24,7 +24,7 @@
 - 需要拉回注意力的状态还会**叫**：音色随皮肤（听声辨项目），节奏随状态（听节奏辨事件）；你正看着的那个会话不出声（**前台静默**）。
 - 宠物列顶上有一枚**用量表**：按来源显示账号用量，多额度组时每 8 秒自动轮播（悬停停在当前组），点击也可手动切换 Codex / Antigravity / Claude 及额度组并重新计时，默认优先显示 Codex。外圈和圆心是首窗口，内圈是第二窗口，灯色从绿到红；悬停展开实际窗口时长与重置时刻。Codex 与 Antigravity 数据缺失或过期显示未知。用量耗尽前就能看到，不用回终端敲 `/usage`。
 - 整列沿屏幕右缘**从上往下**排，起点避开聊天窗口贴顶时的工具栏，下部留给发送按钮之类的东西；宠物和用量表都可拖动。
-- **ESP-Mosaico** 可以通过 USB-C 接管宠物、叫声和用量表，挂接官方多功能交互模块后还可通过顶部 4 颗 RGB LED 呈现宠物**灯语**，拔线后自动回到 Mac。[在 CoreBoard V1.2.1 上使用](#在-esp-mosaico-上显示宠物和用量)
+- **ESP-Mosaico** 可以通过 USB-C 接管宠物、叫声和用量表，会话进入「待确认」时自动弹出详情卡片支持在屏幕上直接审批或切回终端，挂接官方多功能交互模块后还可通过顶部 4 颗 RGB LED 呈现宠物**灯语**，拔线后自动回到 Mac。[在 CoreBoard V1.2.1 上使用](#在-esp-mosaico-上显示宠物和用量)
 - **Supernote Nomad** 与 **Kindle Paperwhite** 可以在同一 Wi-Fi 上查看当前会话、跟随新消息，并在 Mac 授权后回复当前 Codex CLI / Antigravity CLI 会话。[在 Nomad 上查看和回复会话](#在-supernote-nomad-上查看和回复会话)
 
 ## 状态图鉴
@@ -121,12 +121,16 @@ terminal_title = ["thread-id", "activity", "thread-name", "project-name"]
 
 480×480 屏幕左侧轮播主角，右侧每页显示五个会话。所有会话空闲 30 秒后熄屏，触摸屏幕或出现非空闲会话即可唤醒。设备沿用桌面的已阅和前台静默规则。首次安装前需核对实机分区并完整备份，保留 Vibe 与恢复区域。
 
-**多功能交互模块灯语**：断电插入官方多功能交互模块（左槽或右槽均可自动识别）后，顶部 4 颗 WS2812 LED 会以全局最高紧急度态势 + 状态变化瞬时脉冲反映各宠物状态变化（按键下方 2 颗 LED 保持熄灭，预留给未来按键交互），并根据板载 GL5506 光敏传感器在护眼柔和区间（`3..8 / 255`）自动调光；全空闲 30 秒熄屏或断连时同步熄灯。可在 Mac 顶部菜单栏 `red-green` 托盘菜单中通过「Mosaico LED 灯语」随时开启或关闭（默认开启并持久化记住）。固件构建、安装步骤和验收记录见 [Mosaico 开发与验证](docs/mosaico.md)。
+**待确认详情卡片与屏幕审批**：任一会话进入「待确认」且携带审批详情时，ESP-Mosaico 自动切入全屏待确认卡片（支持上下滚动查看具体命令/路径/提问、左右滑动或 `<`/`>` 切换多条、右上角「总览」退回与底栏点回）。Claude Code（`PermissionRequest` 钩子）与 Antigravity CLI（出沙箱 `run_command` 权限桥接钩子）可直接在屏幕上点按「允许 / 拒绝」回传决策，或点「终端」立即切回电脑完整审批菜单；Codex CLI 及其他仅通知类待确认提供详情预览与一键聚焦终端。
+
+**多功能交互模块灯语**：断电插入官方多功能交互模块（底槽或顶槽均可自动识别并对齐方向）后，顶部 4 颗 WS2812 LED 会以全局最高紧急度态势 + 状态变化瞬时脉冲反映各宠物状态变化（按键下方 2 颗 LED 保持熄灭，留待后续加装机械按键再接入交互），并根据板载 GL5506 光敏传感器在护眼柔和区间（`3..8 / 255`）自动调光；全空闲 30 秒熄屏或断连时同步熄灯。可在 Mac 顶部菜单栏 `red-green` 托盘菜单中通过「Mosaico LED 灯语」随时开启或关闭（默认开启并持久化记住）。固件构建、安装步骤和验收记录见 [Mosaico 开发与验证](docs/mosaico.md)。
 
 ## 工作原理
 
 ```
 hooks/session-status.sh              # Claude Code hook：把会话状态写进 ~/.claude/session-status/
+hooks/claude-permission.sh           # Claude Code PermissionRequest 钩子入口（ESP-Mosaico 审批）
+hooks/claude-permission.mjs          # Claude Code 权限请求摘要与 .confirm.sock 桥接逻辑
 hooks/antigravity.sh                 # Antigravity CLI statusLine / hooks 入口：写状态、用量与阅读映射
 hooks/antigravity-state.mjs          # Antigravity CLI 状态机、额度组归一化与对话记录解析
 hooks/antigravity-permission.sh      # Antigravity CLI PreToolUse(run_command) 权限桥接入口（ESP-Mosaico 审批）
