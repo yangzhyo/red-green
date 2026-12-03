@@ -22,6 +22,7 @@ done
 script_dir=$(cd -P "$(dirname "$src")" && pwd)
 entry="$script_dir/antigravity-permission.mjs"
 
+shopt -s execfail
 command -v node >/dev/null && [ -f "$entry" ] || fallback
-node "$entry" || fallback
-exit 0
+exec node "$entry"
+fallback

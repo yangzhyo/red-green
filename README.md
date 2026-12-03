@@ -71,14 +71,14 @@ terminal_title = ["thread-id", "activity", "thread-name", "project-name"]
 
 ### Antigravity CLI
 
-运行 `./scripts/install-antigravity.sh` 即可完成一次性配置，日常继续直接运行 `agy`，无需包装命令。脚本会链接 `~/.gemini/antigravity-cli/red-green-status.sh`，并在备份原文件后幂等合并两处配置（符号链接或非法 JSON 时直接中止不覆盖）：
+运行 `./scripts/install-antigravity.sh` 即可完成一次性配置，日常继续直接运行 `agy`，无需包装命令。脚本会链接 `~/.gemini/antigravity-cli/red-green-status.sh` 与 `~/.gemini/antigravity-cli/red-green-permission.sh`，并在备份原文件后幂等合并两处配置（符号链接或非法 JSON 时直接中止不覆盖）：
 
 1. `~/.gemini/antigravity-cli/settings.json`：优先写入零输出 `statusLine`（`stack_with_default: true`，保留内置底栏）；若你已有自定义 `statusLine`，自动改用零输出 `title` 槽位；若两者均已自定义，则保留原配置并提示在自定义脚本里把 stdin JSON 同步管道给 `~/.gemini/antigravity-cli/red-green-status.sh statusline`。
-2. `~/.gemini/config/hooks.json`：写入独立的 `"red-green"` 条目，仅订阅 `Stop` 与 `ask_question` 的 `PreToolUse` / `PostToolUse`，并按 `/.gemini/antigravity-cli/` 路径过滤，不影响 Antigravity App、Antigravity IDE 及其他工具调用。
+2. `~/.gemini/config/hooks.json`：写入独立的 `"red-green"` 条目，订阅 `Stop`、`ask_question` 的 `PreToolUse` / `PostToolUse` 以及 `run_command` 的 `PreToolUse` 权限桥接（仅对已追踪交互会话中 `BypassSandbox: true` 的出沙箱命令经 ESP-Mosaico 提供「允许 / 拒绝 / 终端」确认，沙箱内命令零延迟中性透传），并按 `/.gemini/antigravity-cli/` 路径过滤，不影响 Antigravity App 与 Antigravity IDE。
 
 已验证 **Antigravity CLI (`agy`) 1.5.18 / 1.5.19**。终端聚焦、已阅与前台静默沿用 Apple Terminal、Ghostty 1.3+ 与 tmux 通路；宠物按项目分配皮肤，会话退出或关窗后 1.5 秒内自动离场。账号用量随 `statusLine` 自动采集，按模型组（如 `Gemini`、`Claude / GPT`）展示五小时与七天窗口，同账号多会话不重复计入；未使用过的窗口显示真实 `0%`，缺失、非法或已过期的窗口显示未知（`?`），不伪装为零用量。用量表存在多个额度组时每 8 秒自动轮播（悬停停在当前组），点击也可手动切换并重置计时。开启局域网会话共享后，Antigravity CLI 会话会出现在 Supernote Nomad 与第 10 代 Kindle Paperwhite 的当前会话列表，打开即可阅读并跟随更新；开启设备回复后也可在 Nomad 与 Kindle 上直接回复当前存活会话（不开放历史会话与继续对话）。
 
-限制：仅支持本机交互式 `agy` 会话，`agy -p` 非交互模式、`agy acp` 编辑器后端、Antigravity App 与 IDE 不在支持范围；`statusLine` 受 CLI 300ms 节流，极短瞬时状态可能合并；若手动停用 `hooks.json` 里的 `red-green`，`ask_question` 弹窗不会触发待确认；电纸书回复要求会话运行在 Apple Terminal、Ghostty 1.3+ 或 tmux 中且回合未在运行中/待确认，不支持历史浏览与继续对话；ESP-Mosaico 已更新固件支持 `Antigravity` 来源展示。恢复安装前配置可使用自动生成的 `.red-green-时间戳.bak` 备份，或移除 `settings.json` 中的对应槽位、`hooks.json` 中的 `"red-green"` 条目并删除 `~/.gemini/antigravity-cli/red-green-status.sh`。
+限制：仅支持本机交互式 `agy` 会话，`agy -p` 非交互模式、`agy acp` 编辑器后端、Antigravity App 与 IDE 不在支持范围；`statusLine` 受 CLI 300ms 节流，极短瞬时状态可能合并；若手动停用 `hooks.json` 里的 `red-green`，`ask_question` 弹窗不会触发待确认；电纸书回复要求会话运行在 Apple Terminal、Ghostty 1.3+ 或 tmux 中且回合未在运行中/待确认，不支持历史浏览与继续对话；ESP-Mosaico 已更新固件支持 `Antigravity` 来源展示。恢复安装前配置可使用自动生成的 `.red-green-时间戳.bak` 备份，或移除 `settings.json` 中的对应槽位、`hooks.json` 中的 `"red-green"` 条目并删除 `~/.gemini/antigravity-cli/red-green-status.sh` 与 `~/.gemini/antigravity-cli/red-green-permission.sh`。
 
 ### Kindle 与 Nomad 首次配对
 
@@ -129,6 +129,8 @@ terminal_title = ["thread-id", "activity", "thread-name", "project-name"]
 hooks/session-status.sh              # Claude Code hook：把会话状态写进 ~/.claude/session-status/
 hooks/antigravity.sh                 # Antigravity CLI statusLine / hooks 入口：写状态、用量与阅读映射
 hooks/antigravity-state.mjs          # Antigravity CLI 状态机、额度组归一化与对话记录解析
+hooks/antigravity-permission.sh      # Antigravity CLI PreToolUse(run_command) 权限桥接入口（ESP-Mosaico 审批）
+hooks/antigravity-permission.mjs     # Antigravity CLI 出沙箱命令审批桥接逻辑
 statusline/usage.sh                  # Claude Code status line：把账号用量写进同一目录（hooks 拿不到用量）
 scripts/install-codex.sh             # 一次性设置 Codex 原生标题，绑定本机终端会话
 scripts/install-antigravity.sh       # 一次性配置 Antigravity CLI statusLine 与极简 hooks.json
@@ -139,7 +141,7 @@ app/
   src-tauri/   Rust：文件 watcher + 命令（快照 / 用量 / 窗口 / 聚焦 / 前台 tty / 叫声）+ 光标轮询（用量表悬停）
 ```
 
-Claude 链路：**hook 在回合边界写状态文件 → Rust watcher 感知变化 → manager 裁决皮肤 / 已阅 / 该不该叫 → 每只 pet 窗口哑渲染**。账号用量走旁路：status line 脚本写同目录的 `usage.json`，宠物列顶上的用量表显示一份（悬停展开明细）。Codex 由客户端标题绑定 tty，再通过本机服务只读接口获取状态与账号用量，合并到同一 manager。Antigravity CLI 由 `statusLine` 与极简 `hooks.json`（`Stop`、`ask_question`）写入同目录的状态、用量与阅读映射文件，Rust 侧校验 `agy` 进程存活后并入同一 manager 与局域网阅读服务。输入与 app 之间的契约见 [docs/protocol.md](docs/protocol.md)，关键架构决策见 [docs/adr/](docs/adr/)。
+Claude 链路：**hook 在回合边界写状态文件 → Rust watcher 感知变化 → manager 裁决皮肤 / 已阅 / 该不该叫 → 每只 pet 窗口哑渲染**。账号用量走旁路：status line 脚本写同目录的 `usage.json`，宠物列顶上的用量表显示一份（悬停展开明细）。Codex 由客户端标题绑定 tty，再通过本机服务只读接口获取状态与账号用量，合并到同一 manager。Antigravity CLI 由 `statusLine` 与 `hooks.json`（`Stop`、`ask_question` 及 `run_command` 出沙箱权限桥接）写入同目录的状态、用量与阅读映射文件，Rust 侧校验 `agy` 进程存活后并入同一 manager 与局域网阅读服务。输入与 app 之间的契约见 [docs/protocol.md](docs/protocol.md)，关键架构决策见 [docs/adr/](docs/adr/)。
 
 宠物形象与叫声都是预渲染、可重跑的：改皮肤看 `app/ui/sprites.js`，改叫声重跑 `scripts/gen-calls.mjs`，顶部这两张图重跑 `scripts/gen-readme-art.sh`。
 

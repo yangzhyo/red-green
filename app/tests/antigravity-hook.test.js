@@ -438,8 +438,8 @@ test("antigravity-permission 仅桥接 CLI 的 BypassSandbox run_command，并�
   assert.equal(JSON.parse(formatAntigravityPermissionOutput("deny")).decision, "deny");
   assert.deepEqual(JSON.parse(formatAntigravityPermissionOutput("passthrough")), { decision: "allow" });
 
-  // 完整 Unix Socket 端到端测试（含子代理 rootConversationId 归属与无会话文件透传）
-  const dir = makeTempDir("rg-agy-perm-");
+  // 完整 Unix Socket 端到端测试（/tmp 避免 macOS 104 字节 sun_path 上限；覆盖子代理归属、死进程过滤与 headless --resume 隔离）
+  const dir = fs.mkdtempSync(path.join("/tmp", "rg-agy-perm-"));
   const sockPath = path.join(dir, ".confirm.sock");
   let nextReply = "allow";
   const received = [];
@@ -457,6 +457,20 @@ test("antigravity-permission 仅桥接 CLI 的 BypassSandbox run_command，并�
   await new Promise((resolve) => server.listen(sockPath, resolve));
   try {
     const cid = "33333333-3333-4333-8333-333333333333";
+    // 先写入同 cid 的已退出残留进程文件，验证不会误匹配死进程
+    fs.writeFileSync(
+      path.join(dir, "antigravity-pid-1111.json"),
+      JSON.stringify({
+        session_id: "pid-1111",
+        source: "antigravity",
+        pid: 1111,
+        conversation_id: cid,
+        project: "stale-proj",
+        tty: "/dev/ttys001",
+        cwd: "/tmp/stale",
+        state: "idle",
+      })
+    );
     fs.writeFileSync(
       path.join(dir, "antigravity-pid-7788.json"),
       JSON.stringify({
@@ -470,6 +484,7 @@ test("antigravity-permission 仅桥接 CLI 的 BypassSandbox run_command，并�
         state: "running",
       })
     );
+    const isPidAlive = (pid) => pid === 7788;
 
     const payload = {
       conversationId: "subagent-9999",
@@ -487,6 +502,7 @@ test("antigravity-permission 仅桥接 CLI 的 BypassSandbox run_command，并�
       dir,
       sockPath,
       processContext: { agyPid: null, tty: "" },
+      isPidAlive,
     });
     assert.deepEqual(JSON.parse(outAllow), { decision: "auto_approve" });
     assert.equal(received[0].source, "antigravity");
@@ -499,6 +515,7 @@ test("antigravity-permission 仅桥接 CLI 的 BypassSandbox run_command，并�
       dir,
       sockPath,
       processContext: { agyPid: 7788, tty: "/dev/ttys004" },
+      isPidAlive,
     });
     assert.equal(JSON.parse(outDeny).decision, "deny");
 
@@ -507,13 +524,33 @@ test("antigravity-permission 仅桥接 CLI 的 BypassSandbox run_command，并�
       dir,
       sockPath,
       processContext: { agyPid: 7788, tty: "/dev/ttys004" },
+      isPidAlive,
     });
     assert.deepEqual(JSON.parse(outPass), { decision: "allow" });
+
+    // 已知父进程为未追踪的 headless `agy -p --resume <cid>`（有 agyPid 但无对应状态文件）：
+    // 绝不回退按 cid 劫持交互会话，直接中性透传
+    const outHeadlessResume = await handleAntigravityPermission(payload, {
+      dir,
+      sockPath,
+      processContext: { agyPid: 9999, tty: "" },
+      isPidAlive,
+    });
+    assert.deepEqual(JSON.parse(outHeadlessResume), { decision: "allow" });
+
+    // 仅有死进程残留文件且无存活同 cid 会话：直接中性透传
+    const outDeadOnly = await handleAntigravityPermission(payload, {
+      dir,
+      sockPath,
+      processContext: { agyPid: null, tty: "" },
+      isPidAlive: () => false,
+    });
+    assert.deepEqual(JSON.parse(outDeadOnly), { decision: "allow" });
 
     // 未追踪的 headless -p 会话不连接 socket，直接中性透传
     const outHeadless = await handleAntigravityPermission(
       { ...payload, conversationId: "headless-abc", rootConversationId: "headless-abc" },
-      { dir, sockPath, processContext: { agyPid: null, tty: "" } }
+      { dir, sockPath, processContext: { agyPid: null, tty: "" }, isPidAlive }
     );
     assert.deepEqual(JSON.parse(outHeadless), { decision: "allow" });
     assert.equal(received.length, 3);

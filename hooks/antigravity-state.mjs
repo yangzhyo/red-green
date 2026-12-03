@@ -810,7 +810,7 @@ function pruneDeadSessions(dir, currentPid, activeCid) {
   }
 }
 
-export function findSessionFileByConversation(dir, cid) {
+function findSessionFileByConversation(dir, cid) {
   if (!validConversationId(cid)) return null;
   let entries;
   try {

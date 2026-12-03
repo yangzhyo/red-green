@@ -11,10 +11,10 @@ import { fileURLToPath } from "node:url";
 import { requestDecision } from "./claude-permission.mjs";
 import {
   discoverProcessContext,
-  findSessionFileByConversation,
   isCliTranscriptPath,
   sliceStart,
   statusDir,
+  validConversationId,
 } from "./antigravity-state.mjs";
 
 const PASSTHROUGH_JSON = JSON.stringify({ decision: "allow" });
@@ -59,31 +59,17 @@ export function formatAntigravityPermissionOutput(action) {
   return PASSTHROUGH_JSON;
 }
 
-export function resolveTrackedSession(dir, payload, processContext = null) {
-  const ctx = processContext ?? discoverProcessContext();
-  const cids = [payload?.conversationId, payload?.rootConversationId, payload?.conversation_id]
-    .filter((v) => typeof v === "string" && v.trim().length > 0);
-
-  let file = null;
-  let pid = ctx?.agyPid ?? null;
-  if (pid) {
-    const candidate = path.join(dir, `antigravity-pid-${pid}.json`);
-    if (fs.existsSync(candidate)) {
-      file = candidate;
-    }
+function defaultIsPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e?.code !== "ESRCH";
   }
-  if (!file) {
-    for (const cid of cids) {
-      const found = findSessionFileByConversation(dir, cid);
-      if (found) {
-        file = found.file;
-        pid = found.pid ?? pid;
-        break;
-      }
-    }
-  }
-  if (!file) return null;
+}
 
+function readTrackedFile(file, isPidAlive) {
   let data = null;
   try {
     data = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -91,6 +77,62 @@ export function resolveTrackedSession(dir, payload, processContext = null) {
     return null;
   }
   if (!data || data.source !== "antigravity") return null;
+  if (typeof data.pid === "number" && !isPidAlive(data.pid)) {
+    return null;
+  }
+  return data;
+}
+
+function findLiveSessionByConversation(dir, cid, isPidAlive) {
+  if (!validConversationId(cid)) return null;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return null;
+  }
+  for (const name of entries) {
+    if (
+      !name.startsWith("antigravity-") ||
+      !name.endsWith(".json") ||
+      name === "antigravity-usage.json"
+    ) {
+      continue;
+    }
+    const full = path.join(dir, name);
+    const data = readTrackedFile(full, isPidAlive);
+    if (data && data.conversation_id === cid) {
+      return { data, pid: data.pid ?? null };
+    }
+  }
+  return null;
+}
+
+export function resolveTrackedSession(dir, payload, processContext = null, isPidAlive = defaultIsPidAlive) {
+  const ctx = processContext ?? discoverProcessContext();
+  const cids = [payload?.conversationId, payload?.rootConversationId, payload?.conversation_id]
+    .filter((v) => typeof v === "string" && v.trim().length > 0);
+
+  let data = null;
+  let pid = ctx?.agyPid ?? null;
+  if (pid) {
+    // 已知父进程为 agy 时严格按自身 PID 绑定，防止无 statusLine 的 headless `agy -p --resume` 劫持其他会话。
+    const candidate = path.join(dir, `antigravity-pid-${pid}.json`);
+    if (fs.existsSync(candidate)) {
+      data = readTrackedFile(candidate, isPidAlive);
+    }
+  } else {
+    // 仅当 hook 脱离 agy 进程树（如由 language server 派生）时按会话 ID 匹配存活会话，并跳过已退出进程的残留文件。
+    for (const cid of cids) {
+      const found = findLiveSessionByConversation(dir, cid, isPidAlive);
+      if (found) {
+        data = found.data;
+        pid = found.pid ?? pid;
+        break;
+      }
+    }
+  }
+  if (!data) return null;
 
   const sessionId =
     typeof data.session_id === "string" && /^[A-Za-z0-9_-]+$/.test(data.session_id)
@@ -129,7 +171,12 @@ export async function handleAntigravityPermission(payload, opts = {}) {
     return PASSTHROUGH_JSON;
   }
 
-  const session = resolveTrackedSession(dir, payload, opts.processContext ?? null);
+  const session = resolveTrackedSession(
+    dir,
+    payload,
+    opts.processContext ?? null,
+    opts.isPidAlive ?? defaultIsPidAlive
+  );
   if (!session) {
     return PASSTHROUGH_JSON;
   }
