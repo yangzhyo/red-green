@@ -667,3 +667,113 @@ fn antigravity_and_claude_coexist_on_nomad_and_kindle_endpoints() {
     drop(reader);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn antigravity_app_is_readonly_on_nomad_and_kindle_http_endpoints() {
+    use red_green::reader::live::LiveSource;
+    use serde_json::json;
+    let response_body = |resp: &str| resp.split_once("\r\n\r\n").unwrap().1.to_owned();
+    let dir = std::env::temp_dir().join(format!(
+        "red-green-agy-app-http-{}",
+        std::process::id()
+    ));
+    let reader_dir = dir.join(".reader");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&reader_dir).unwrap();
+    let transcript = dir.join("app_transcript_full.jsonl");
+    std::fs::write(
+        &transcript,
+        format!(
+            "{}\n{}\n",
+            json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\n检查 App 阅读页\n</USER_REQUEST>"}),
+            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"App 阅读页工作正常。"})
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        reader_dir.join("antigravity-app-cid-60"),
+        format!("{}\n", transcript.display()),
+    )
+    .unwrap();
+
+    static APP_SNAP: Mutex<Vec<serde_json::Value>> = Mutex::new(Vec::new());
+    *APP_SNAP.lock().unwrap() = vec![json!({
+        "session_id": "app-cid-60",
+        "source": "antigravity",
+        "client": "app",
+        "conversation_id": "cid-60",
+        "title": "App 阅读测试",
+        "project": "delta",
+        "state": "completed",
+        "tty": "app:com.google.antigravity",
+        "since": "2026-12-11T07:00:00Z"
+    })];
+
+    let live = LiveSource::new(
+        || APP_SNAP.lock().unwrap().clone(),
+        dir.clone(),
+        dir.join("unused.sock"),
+    );
+    let reader = Reader::start("127.0.0.1:0".parse().unwrap(), live).unwrap();
+    let code = json!({"code": reader.new_code()}).to_string();
+    let pair = request(&reader, "POST", "/pair", &code, "");
+    let cookie = pair
+        .lines()
+        .find_map(|l| l.strip_prefix("Set-Cookie: "))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    // 即使 Mac 开启回复权限，Antigravity App 会话仍保持只读
+    assert_eq!(reader.toggle_replies(), Some(true));
+
+    let list_body = response_body(&request(&reader, "GET", "/sessions", "", cookie));
+    let list: serde_json::Value = serde_json::from_str(&list_body).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["key"], "antigravity-app-cid-60");
+    assert_eq!(list[0]["source"], "Antigravity App");
+    assert_eq!(list[0]["title"], "App 阅读测试");
+
+    let msg_body = response_body(&request(
+        &reader,
+        "GET",
+        "/sessions/antigravity-app-cid-60/messages",
+        "",
+        cookie,
+    ));
+    let msg: serde_json::Value = serde_json::from_str(&msg_body).unwrap();
+    assert_eq!(msg["messages"].as_array().unwrap().len(), 2);
+    assert!(msg["replyTicket"].is_null());
+
+    // Nomad 直接发送回复返回 405
+    let post_resp = request(
+        &reader,
+        "POST",
+        "/sessions/antigravity-app-cid-60/messages",
+        &json!({"ticket": "any", "text": "不应允许"}).to_string(),
+        cookie,
+    );
+    assert!(post_resp.starts_with("HTTP/1.1 405"));
+
+    // Kindle 正文不含回复入口，直接访问回复表单返回 405
+    let kindle_page = request(&reader, "GET", "/kindle/read/antigravity-app-cid-60", "", cookie);
+    assert!(kindle_page.starts_with("HTTP/1.1 200"));
+    assert!(kindle_page.contains("App 阅读页工作正常。"));
+    assert!(!kindle_page.contains("/kindle/reply/antigravity-app-cid-60"));
+    let kindle_reply = request(&reader, "GET", "/kindle/reply/antigravity-app-cid-60", "", cookie);
+    assert!(kindle_reply.starts_with("HTTP/1.1 405"));
+
+    // 会话离场后返回 410
+    APP_SNAP.lock().unwrap().clear();
+    assert!(request(
+        &reader,
+        "GET",
+        "/sessions/antigravity-app-cid-60/messages",
+        "",
+        cookie,
+    )
+    .starts_with("HTTP/1.1 410"));
+
+    drop(reader);
+    let _ = std::fs::remove_dir_all(dir);
+}

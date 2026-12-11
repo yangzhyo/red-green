@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// red-green: Antigravity CLI 会话状态、账号用量与阅读映射采集模块。
-// 由 hooks/antigravity.sh 在 statusLine / title 与极简 hooks（Stop、ask_question）中调用。
+// red-green: Antigravity CLI 与 Antigravity App 会话状态、账号用量与阅读映射采集模块。
+// 由 hooks/antigravity.sh 在 CLI statusLine / title 与共享 hooks.json 中调用。
 // 必须保持快速、静默容错；写入 ~/.claude/session-status/（或 RED_GREEN_STATUS_DIR），app 只读。
 
 import fs from "node:fs";
@@ -11,6 +11,8 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const USAGE_FILE = "antigravity-usage.json";
+export const ANTIGRAVITY_APP_TARGET = "app:com.google.antigravity";
+const APP_IDLE_PRUNE_MS = 20 * 60 * 1000;
 const TERMINAL_STATES = new Set(["idle", "completed", "your_turn", "aborted"]);
 const RUNNING_AGENT_STATES = new Set(["working", "thinking", "tool_use"]);
 const INIT_AGENT_STATES = new Set(["authenticating", "initializing"]);
@@ -63,8 +65,38 @@ export function isCliTranscriptPath(transcriptPath, artifactDir) {
   return paths.some((p) => /(?:^|[\\/])\.gemini[\\/]antigravity-cli(?:[\\/]|$)/.test(p));
 }
 
+export function isAppTranscriptPath(transcriptPath, artifactDir) {
+  const paths = [transcriptPath, artifactDir].filter((p) => typeof p === "string" && p.length > 0);
+  if (paths.length === 0) return false;
+  return paths.some((p) => /(?:^|[\\/])\.gemini[\\/]antigravity(?:[\\/]|$)/.test(p));
+}
+
+export function classifyClient(transcriptPath, artifactDir) {
+  if (isCliTranscriptPath(transcriptPath, artifactDir)) return "cli";
+  if (isAppTranscriptPath(transcriptPath, artifactDir)) return "app";
+  return "other";
+}
+
 export function validConversationId(id) {
   return typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id);
+}
+
+function validReaderKey(key) {
+  return typeof key === "string" && /^[A-Za-z0-9_-]{1,160}$/.test(key);
+}
+
+function firstExistingCandidate(candidates, exists) {
+  const seen = new Set();
+  for (const candidate of candidates) {
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    try {
+      if (path.isAbsolute(candidate) && exists(candidate)) return candidate;
+    } catch {
+      // ignore
+    }
+  }
+  return "";
 }
 
 // agy 1.5.18 的 statusLine 将 transcript_path 误指向 ~/.gemini/antigravity/brain/...，
@@ -90,17 +122,98 @@ export function resolveTranscriptPath(cid, reportedPath, homeDir = os.homedir(),
       candidates.push(expanded);
     }
   }
-  const seen = new Set();
-  for (const candidate of candidates) {
-    if (seen.has(candidate)) continue;
-    seen.add(candidate);
+  return firstExistingCandidate(candidates, exists);
+}
+
+// Antigravity App 对话记录位于 ~/.gemini/antigravity/brain/<cid>/.system_generated/logs/transcript_full.jsonl。
+export function resolveAppTranscriptPath(cid, reportedPath, homeDir = os.homedir(), exists = fs.existsSync) {
+  const candidates = [];
+  if (validConversationId(cid)) {
+    const appLogs = path.join(homeDir, ".gemini", "antigravity", "brain", cid, ".system_generated", "logs");
+    candidates.push(path.join(appLogs, "transcript_full.jsonl"));
+    candidates.push(path.join(appLogs, "transcript.jsonl"));
+  }
+  if (typeof reportedPath === "string" && reportedPath.length > 0) {
+    const expanded = reportedPath.startsWith("~/") ? path.join(homeDir, reportedPath.slice(2)) : reportedPath;
+    if (!cid || expanded.includes(cid)) {
+      if (path.basename(expanded) === "transcript.jsonl") {
+        candidates.push(path.join(path.dirname(expanded), "transcript_full.jsonl"));
+      }
+      candidates.push(expanded);
+    }
+  }
+  return firstExistingCandidate(candidates, exists);
+}
+
+function workspaceUriToPath(rawUris) {
+  if (typeof rawUris !== "string" || !rawUris.trim()) return "";
+  let list = [];
+  const trimmed = rawUris.trim();
+  if (trimmed.startsWith("[")) {
     try {
-      if (path.isAbsolute(candidate) && exists(candidate)) return candidate;
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) list = parsed.filter((u) => typeof u === "string");
     } catch {
       // ignore
     }
   }
+  if (list.length === 0) {
+    list = trimmed
+      .split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  for (const item of list) {
+    if (item.startsWith("file://")) {
+      try {
+        const parsed = new URL(item);
+        const decoded = decodeURIComponent(parsed.pathname);
+        if (decoded) return decoded;
+      } catch {
+        // ignore
+      }
+    } else if (path.isAbsolute(item)) {
+      return item;
+    }
+  }
   return "";
+}
+
+export function lookupAppConversationSummary(cid, homeDir = os.homedir()) {
+  if (!validConversationId(cid)) return null;
+  const dbPath = path.join(homeDir, ".gemini", "antigravity", "conversation_summaries.db");
+  if (!fs.existsSync(dbPath)) return null;
+  const queryWithParents = `SELECT COALESCE(cs.nesting_depth, 0) AS nesting_depth, COALESCE(cs.parent_conversation_id, '') AS parent_conversation_id, COALESCE(cs.title, '') AS title, COALESCE(cs.workspace_uris, '') AS workspace_uris, EXISTS(SELECT 1 FROM conversation_parents cp WHERE cp.conversation_id = '${cid}') AS has_parent FROM (SELECT '${cid}' AS cid) q LEFT JOIN conversation_summaries cs ON cs.conversation_id = q.cid LIMIT 1;`;
+  const queryFallback = `SELECT COALESCE(nesting_depth, 0) AS nesting_depth, COALESCE(parent_conversation_id, '') AS parent_conversation_id, COALESCE(title, '') AS title, COALESCE(workspace_uris, '') AS workspace_uris, 0 AS has_parent FROM conversation_summaries WHERE conversation_id = '${cid}' LIMIT 1;`;
+  for (const sql of [queryWithParents, queryFallback]) {
+    try {
+      const out = execFileSync(
+        "sqlite3",
+        ["-readonly", "-cmd", ".timeout 200", "-json", dbPath, sql],
+        {
+          encoding: "utf8",
+          timeout: 800,
+          stdio: ["ignore", "pipe", "ignore"],
+        }
+      ).trim();
+      if (!out) return null;
+      const rows = JSON.parse(out);
+      const row = Array.isArray(rows) ? rows[0] : null;
+      if (!row || typeof row !== "object") return null;
+      const isSubagent =
+        Number(row.nesting_depth) > 0 ||
+        (typeof row.parent_conversation_id === "string" && row.parent_conversation_id.trim().length > 0) ||
+        Number(row.has_parent) > 0;
+      return {
+        isSubagent,
+        title: normalizeTitle(row.title),
+        workspacePath: workspaceUriToPath(row.workspace_uris),
+      };
+    } catch {
+      // try fallback query
+    }
+  }
+  return null;
 }
 
 export function extractLastPendingTool(jsonlContent) {
@@ -350,6 +463,8 @@ export function nextSessionState({
   prev,
   transcriptText = "",
   nowIso = new Date().toISOString(),
+  client = "cli",
+  fallbackTitle = "",
 }) {
   // statusLine 中显式传入 conversation_id: ""（如执行 /clear 后）必须按清空处理，不能回退到旧会话 ID。
   const hasExplicitStatusCid =
@@ -369,8 +484,42 @@ export function nextSessionState({
   const prevEvent = sameConv ? prev?.event : null;
   const prevSince = sameConv ? prev?.since : null;
   const prevDetail = sameConv ? prev?.detail ?? "" : "";
-  const reportedTitle = normalizeTitle(payload?.conversation_title);
+  const reportedTitle = normalizeTitle(payload?.conversation_title) || normalizeTitle(fallbackTitle);
   const title = reportedTitle || (sameConv ? prev?.title ?? "" : "");
+
+  if (kind === "sessionstart") {
+    if (prev && sameConv && prevState && prevState !== "idle") {
+      return {
+        conversation_id: cid,
+        title,
+        state: prevState,
+        detail: prevDetail,
+        ...(prevState === "awaiting" && prev?.confirm ? { confirm: prev.confirm } : {}),
+        since: prevSince || nowIso,
+        event: prevEvent || "SessionStart",
+      };
+    }
+    return {
+      conversation_id: cid,
+      title,
+      state: "idle",
+      detail: "",
+      since: prevState === "idle" && prevSince ? prevSince : nowIso,
+      event: "SessionStart",
+    };
+  }
+
+  if (kind === "preinvocation") {
+    const unchanged = prevState === "running";
+    return {
+      conversation_id: cid,
+      title,
+      state: "running",
+      detail: "",
+      since: unchanged && prevSince ? prevSince : nowIso,
+      event: "PreInvocation",
+    };
+  }
 
 function safeConfirmId(prefix, nowIso) {
   return `${prefix}-${String(nowIso || "").replace(/[^A-Za-z0-9_-]/g, "")}`;
@@ -419,9 +568,10 @@ function buildStatusAwaiting({
     const opts = Array.isArray(first?.options)
       ? first.options.filter((o) => typeof o === "string" && o.trim()).slice(0, 4)
       : [];
+    const clientLabel = client === "app" ? "Antigravity App" : "Antigravity CLI";
     const confirmBody = opts.length
       ? `${firstQ}\n${opts.map((o, idx) => `${idx + 1}. ${o}`).join("\n")}`
-      : firstQ || "Antigravity CLI 正在等待你的选择";
+      : firstQ || `${clientLabel} 正在等待你的选择`;
     return {
       conversation_id: cid,
       title,
@@ -618,14 +768,23 @@ function statusDir() {
 
 function discoverProcessContext() {
   const envPid = process.env.RED_GREEN_AGY_PID ? Number(process.env.RED_GREEN_AGY_PID) : null;
+  const envAppPid = process.env.RED_GREEN_AGY_APP_PID ? Number(process.env.RED_GREEN_AGY_APP_PID) : null;
   const envTty = process.env.RED_GREEN_AGY_TTY ?? null;
-  if (envPid && Number.isInteger(envPid) && envPid > 0) {
-    return { agyPid: envPid, tty: envTty ?? "" };
+  if (
+    (envPid && Number.isInteger(envPid) && envPid > 0) ||
+    (envAppPid && Number.isInteger(envAppPid) && envAppPid > 0)
+  ) {
+    return {
+      agyPid: envPid && envPid > 0 ? envPid : null,
+      appPid: envAppPid && envAppPid > 0 ? envAppPid : null,
+      tty: envTty ?? "",
+    };
   }
   let pid = process.pid;
   let tty = "";
   let agyPid = null;
-  for (let i = 0; i < 10; i++) {
+  let appPid = null;
+  for (let i = 0; i < 12; i++) {
     let out = "";
     try {
       out = execFileSync("ps", ["-o", "ppid=,tty=,comm=", "-p", String(pid)], {
@@ -640,7 +799,8 @@ function discoverProcessContext() {
     if (!match) break;
     const ppid = Number(match[1]);
     const t = match[2];
-    const comm = path.basename(match[3].trim());
+    const fullComm = match[3].trim();
+    const comm = path.basename(fullComm);
     if (!tty && t && t !== "??") {
       tty = `/dev/${t}`;
     }
@@ -649,10 +809,14 @@ function discoverProcessContext() {
       if (t && t !== "??") tty = `/dev/${t}`;
       break;
     }
+    if (!appPid && fullComm.endsWith("/Antigravity.app/Contents/MacOS/Antigravity")) {
+      appPid = pid;
+      break;
+    }
     if (!ppid || ppid <= 1) break;
     pid = ppid;
   }
-  return { agyPid, tty };
+  return { agyPid, appPid, tty };
 }
 
 function projectName(cwd) {
@@ -669,6 +833,36 @@ function projectName(cwd) {
   return path.basename(cwd) || "?";
 }
 
+function sanitizeProjectTitle(title, maxBytes = 120) {
+  if (typeof title !== "string") return "";
+  const clean = title.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  let out = "";
+  let bytes = 0;
+  for (const ch of clean) {
+    const len = Buffer.byteLength(ch, "utf8");
+    if (bytes + len > maxBytes) break;
+    out += ch;
+    bytes += len;
+  }
+  return out.trim();
+}
+
+export function resolveAppProject({ cwd, title, prev }) {
+  const prevProject = typeof prev?.project === "string" ? prev.project.trim() : "";
+  const isPlaceholder = !prevProject || prevProject === "?" || prevProject === "Antigravity";
+  if (!isPlaceholder) {
+    return prevProject;
+  }
+  if (cwd) {
+    const fromDir = projectName(cwd);
+    if (fromDir && fromDir !== "?") return fromDir;
+  }
+  const fromTitle = sanitizeProjectTitle(title);
+  if (fromTitle) return fromTitle;
+  return "Antigravity";
+}
+
 function atomicWrite(filePath, content, mode = 0o600) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
@@ -677,10 +871,10 @@ function atomicWrite(filePath, content, mode = 0o600) {
   fs.renameSync(tmp, filePath);
 }
 
-function writeReaderMapping(dir, cid, value) {
-  if (!validConversationId(cid) || !value) return;
+function writeReaderMapping(dir, key, value) {
+  if (!validReaderKey(key) || !value) return;
   const readerDir = path.join(dir, ".reader");
-  const mappingFile = path.join(readerDir, `antigravity-${cid}`);
+  const mappingFile = path.join(readerDir, key);
   try {
     if (fs.existsSync(mappingFile) && fs.readFileSync(mappingFile, "utf8").trim() === value) {
       return;
@@ -800,10 +994,54 @@ function pruneDeadSessions(dir, currentPid, activeCid) {
   for (const item of dead) {
     // 若新进程通过 --resume 接续了同一 conversation_id，不得把活映射覆写为 ended。
     if (item.cid && !liveCids.has(item.cid)) {
-      writeReaderMapping(dir, item.cid, "ended");
+      writeReaderMapping(dir, `antigravity-${item.cid}`, "ended");
     }
     try {
       fs.rmSync(item.full, { force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function pruneDeadAppSessions(dir, currentCid, currentAppPid, nowMs) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    const m = name.match(/^antigravity-app-([A-Za-z0-9_-]+)\.json$/);
+    if (!m) continue;
+    const cid = m[1];
+    if (cid === currentCid) continue;
+    const full = path.join(dir, name);
+    let data = null;
+    try {
+      data = JSON.parse(fs.readFileSync(full, "utf8"));
+    } catch {
+      continue;
+    }
+    let stale = false;
+    const pid = Number(data?.app_pid);
+    if (pid > 0 && pid !== currentAppPid) {
+      try {
+        process.kill(pid, 0);
+      } catch (e) {
+        if (e?.code === "ESRCH") stale = true;
+      }
+    }
+    if (!stale && data?.state === "idle") {
+      const sinceMs = Date.parse(data?.since ?? "");
+      if (Number.isFinite(sinceMs) && nowMs - sinceMs >= APP_IDLE_PRUNE_MS) {
+        stale = true;
+      }
+    }
+    if (!stale) continue;
+    writeReaderMapping(dir, `antigravity-app-${cid}`, "ended");
+    try {
+      fs.rmSync(full, { force: true });
     } catch {
       // ignore
     }
@@ -819,7 +1057,14 @@ function findSessionFileByConversation(dir, cid) {
     return null;
   }
   for (const name of entries) {
-    if (!name.startsWith("antigravity-") || !name.endsWith(".json") || name === USAGE_FILE) continue;
+    if (
+      !name.startsWith("antigravity-") ||
+      name.startsWith("antigravity-app-") ||
+      !name.endsWith(".json") ||
+      name === USAGE_FILE
+    ) {
+      continue;
+    }
     const full = path.join(dir, name);
     try {
       const data = JSON.parse(fs.readFileSync(full, "utf8"));
@@ -846,6 +1091,111 @@ function appendEventLog(dir, line) {
   }
 }
 
+function handleAppHook(kind, payload, { dir, homeDir, now, nowIso, ctx, appSummaryLookup }) {
+  const cid =
+    (typeof payload?.conversationId === "string" && payload.conversationId) ||
+    (typeof payload?.conversation_id === "string" && payload.conversation_id) ||
+    (typeof payload?.session_id === "string" && payload.session_id) ||
+    "";
+  if (!validConversationId(cid)) {
+    return { written: false, reason: "invalid-cid" };
+  }
+  if (typeof payload?.parentConversationId === "string" && payload.parentConversationId.trim()) {
+    return { written: false, reason: "subagent" };
+  }
+  const summary =
+    typeof appSummaryLookup === "function"
+      ? appSummaryLookup(cid, homeDir)
+      : lookupAppConversationSummary(cid, homeDir);
+  if (summary?.isSubagent) {
+    return { written: false, reason: "subagent" };
+  }
+
+  const file = path.join(dir, `antigravity-app-${cid}.json`);
+  const dirKey = crypto.createHash("sha256").update(path.resolve(dir)).digest("hex").slice(0, 12);
+  const lockDir = path.join(os.tmpdir(), `red-green-agy-lock-${dirKey}-app-${cid}`);
+  return withFileLock(lockDir, () => {
+    let prev = null;
+    try {
+      prev = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      prev = null;
+    }
+    const reportedTranscript = payload?.transcriptPath || payload?.transcript_path || "";
+    const resolvedTranscript = resolveAppTranscriptPath(cid, reportedTranscript, homeDir);
+    if (resolvedTranscript) {
+      writeReaderMapping(dir, `antigravity-app-${cid}`, resolvedTranscript);
+    }
+
+    const transcriptText = kind === "stop" ? readTranscriptTail(resolvedTranscript) : "";
+    const transition = nextSessionState({
+      kind,
+      payload,
+      prev,
+      transcriptText,
+      nowIso,
+      client: "app",
+      fallbackTitle: summary?.title || "",
+    });
+    if (!transition) return { written: false, reason: "ignored" };
+
+    const cwd =
+      payload?.cwd ||
+      (Array.isArray(payload?.workspacePaths) ? payload.workspacePaths[0] : "") ||
+      summary?.workspacePath ||
+      prev?.cwd ||
+      "";
+    const project = resolveAppProject({ cwd, title: transition.title, prev });
+    const appPid = ctx?.appPid || prev?.app_pid || null;
+
+    const next = {
+      session_id: `app-${cid}`,
+      source: "antigravity",
+      client: "app",
+      ...(appPid ? { app_pid: appPid } : { check_app_running: true }),
+      conversation_id: cid,
+      ...(transition.title ? { title: transition.title } : {}),
+      state: transition.state,
+      cwd,
+      project,
+      tty: ANTIGRAVITY_APP_TARGET,
+      detail: transition.detail,
+      ...(transition.state === "awaiting" && transition.confirm
+        ? { confirm: { ...transition.confirm, can_focus: true } }
+        : {}),
+      since: transition.since,
+      event: transition.event,
+    };
+
+    const sameSnapshot =
+      prev &&
+      prev.state === next.state &&
+      prev.since === next.since &&
+      prev.conversation_id === next.conversation_id &&
+      (prev.title ?? "") === (next.title ?? "") &&
+      prev.tty === next.tty &&
+      prev.cwd === next.cwd &&
+      prev.project === next.project &&
+      prev.detail === next.detail &&
+      (prev.app_pid ?? null) === (next.app_pid ?? null) &&
+      JSON.stringify(prev.confirm ?? null) === JSON.stringify(next.confirm ?? null) &&
+      prev.event === next.event;
+    if (sameSnapshot) {
+      return { written: false, reason: "unchanged", session: next };
+    }
+
+    const stateChanged = !prev || prev.state !== next.state;
+    atomicWrite(file, `${JSON.stringify(next)}\n`, 0o600);
+    if (stateChanged) {
+      appendEventLog(dir, `${nowIso} agy-app:${cid.slice(0, 8)} ${next.event} -> ${next.state}`);
+    }
+    if (!prev) {
+      pruneDeadAppSessions(dir, cid, appPid, now.getTime());
+    }
+    return { written: true, session: next };
+  });
+}
+
 export function handleEvent(kind, payload, opts = {}) {
   const dir = opts.dir ?? statusDir();
   const homeDir = opts.homeDir ?? os.homedir();
@@ -854,10 +1204,31 @@ export function handleEvent(kind, payload, opts = {}) {
   const nowSec = Math.floor(now.getTime() / 1000);
   fs.mkdirSync(dir, { recursive: true });
 
-  const isHook = kind === "pretool" || kind === "posttool" || kind === "stop";
+  const isHook =
+    kind === "sessionstart" ||
+    kind === "preinvocation" ||
+    kind === "pretool" ||
+    kind === "posttool" ||
+    kind === "stop";
+  const allowAny = opts.allowAnyPath ?? process.env.RED_GREEN_AGY_ALLOW_ANY_PATH === "1";
   if (isHook) {
-    const allowAny = opts.allowAnyPath ?? process.env.RED_GREEN_AGY_ALLOW_ANY_PATH === "1";
-    if (!allowAny && !isCliTranscriptPath(payload?.transcriptPath, payload?.artifactDirectoryPath)) {
+    const client = classifyClient(payload?.transcriptPath, payload?.artifactDirectoryPath);
+    if (client === "app") {
+      const ctx = opts.processContext ?? discoverProcessContext();
+      return handleAppHook(kind, payload, {
+        dir,
+        homeDir,
+        now,
+        nowIso,
+        ctx,
+        appSummaryLookup: opts.appSummaryLookup,
+      });
+    }
+    // CLI 不消费 SessionStart / PreInvocation（由 statusLine 负责入场与运行中，保持零额外开销）。
+    if (kind === "sessionstart" || kind === "preinvocation") {
+      return { written: false, reason: "non-app" };
+    }
+    if (!allowAny && client !== "cli") {
       return { written: false, reason: "non-cli" };
     }
   }
@@ -907,10 +1278,10 @@ export function handleEvent(kind, payload, opts = {}) {
     const resolvedTranscript = resolveTranscriptPath(effectiveCid, reportedTranscript, homeDir);
 
     if (prev?.conversation_id && prev.conversation_id !== effectiveCid) {
-      writeReaderMapping(dir, prev.conversation_id, "ended");
+      writeReaderMapping(dir, `antigravity-${prev.conversation_id}`, "ended");
     }
     if (validConversationId(effectiveCid) && resolvedTranscript) {
-      writeReaderMapping(dir, effectiveCid, resolvedTranscript);
+      writeReaderMapping(dir, `antigravity-${effectiveCid}`, resolvedTranscript);
     }
 
     const agentStateLower = String(payload?.agent_state ?? "idle").toLowerCase();
@@ -995,7 +1366,7 @@ function runCli() {
   const kind = mode === "hook" ? sub.toLowerCase() : "statusline";
   const hookStdout =
     mode === "hook"
-      ? kind === "posttool"
+      ? kind === "posttool" || kind === "sessionstart" || kind === "preinvocation"
         ? "{}\n"
         : '{"decision":"allow"}\n'
       : "";
@@ -1006,6 +1377,8 @@ function runCli() {
     const inferredKind =
       mode === "hook" && !kind
         ? {
+            SessionStart: "sessionstart",
+            PreInvocation: "preinvocation",
             PreToolUse: "pretool",
             PostToolUse: "posttool",
             Stop: "stop",
@@ -1015,7 +1388,7 @@ function runCli() {
       handleEvent(inferredKind, payload);
     }
   } catch {
-    // fail-silent: 绝不阻塞或打断 Antigravity CLI
+    // fail-silent: 绝不阻塞或打断 Antigravity CLI / App
   }
   if (hookStdout) {
     process.stdout.write(hookStdout);

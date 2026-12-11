@@ -1,6 +1,6 @@
-# red-green：CLI 会话桌面宠物
+# red-green：会话桌面宠物
 
-让用户在终端不在前台时，仍能及时感知本机 Claude Code / Codex CLI / Antigravity CLI 会话的状态，以及账号用量还剩多少。感知的载体是一只桌面宠物：一个常驻屏幕的环境状态指示器，用行为动画表达会话状态，而不是用弹窗打断用户；用量则由宠物列顶上共用的一枚用量表承担。
+让用户在终端或桌面客户端不在前台时，仍能及时感知本机 Claude Code / Codex CLI / Antigravity CLI / Antigravity App 会话的状态，以及账号用量还剩多少。感知的载体是一只桌面宠物：一个常驻屏幕的环境状态指示器，用行为动画表达会话状态，而不是用弹窗打断用户；用量则由宠物列顶上共用的一枚用量表承担。
 
 ## Language
 
@@ -21,7 +21,7 @@ _Avoid_: emoji（那只是内容之一，不是这个元素）、提示框、通
 _Avoid_: pet name（宠物没有自己的名字，牌上写的是项目）、标签（泛称，易与 HTML tag 混淆）
 
 **用量 (Usage)**:
-账号在限额窗口内已消耗的比例。Claude Code 使用五小时与七天窗口，来自 status line；Codex CLI 通过本机 App Server 获取窗口时长、比例和重置时刻；Antigravity CLI 通过 status line 的 `quota` 字段获取各模型组的限额窗口、已用比例和重置时刻。用量属于账号，不属于任何会话，不按会话数量累计。Codex 与 Antigravity 缺失、非法或超过重置时刻的值视为未知，不伪装为零用量；Antigravity 尚未使用过的窗口（剩余比例 100%、无重置倒计时）如实显示 0%。
+账号在限额窗口内已消耗的比例。Claude Code 使用五小时与七天窗口，来自 status line；Codex CLI 通过本机 App Server 获取窗口时长、比例和重置时刻；Antigravity CLI 通过 status line 的 `quota` 字段获取各模型组的限额窗口、已用比例和重置时刻，Antigravity App 在场时由本机 `agy usage --json` 定期刷新并共用同一账号视图。用量属于账号，不属于任何会话，不按会话数量累计。Codex 与 Antigravity 缺失、非法或超过重置时刻的值视为未知，不伪装为零用量；Antigravity 尚未使用过的窗口（剩余比例 100%、无重置倒计时）如实显示 0%。
 _Avoid_: 配额（那是上限，用量是已用）、额度（同上）、token 数（用量以比例计，不以 token 计）
 
 **用量表 (Usage Gauge)**:
@@ -29,7 +29,7 @@ _Avoid_: 配额（那是上限，用量是已用）、额度（同上）、token
 _Avoid_: 仪表盘（那是 dashboard，这只是一个表）、进度条（形态之一，不是这个元素）
 
 **来源 (Source)**：
-会话或用量所属的工具，当前为 Claude Code (`claude`)、Codex CLI (`codex`) 与 Antigravity CLI (`antigravity`)。会话 ID 按来源区分，用量不跨来源合并。
+会话或用量所属的工具，当前为 Claude Code (`claude`)、Codex CLI (`codex`) 与 Antigravity (`antigravity`，涵盖 Antigravity CLI 与 Antigravity App)。会话 ID 按来源及客户端区分，用量不跨来源合并，同账号下的 Antigravity CLI 与 Antigravity App 共用一份账号用量。
 
 **可读会话 (Readable Session)**：
 red-green 当前识别且来源已能提供对话记录的本机会话。配对设备开启阅读页后，可以查看其中面向用户的提问和回复。
@@ -53,7 +53,7 @@ Mosaico 保留的应用管理固件，可管理、保存和打开 Idea。按住 
 同一账号下由 Codex `limitId` 或 Antigravity 模型分组（如 Gemini、Claude / GPT）区分的限额集合，各组有独立的窗口、用量和重置时刻。用量表一次显示一组，可点击切换。
 
 **会话状态 (Session State)**:
-一个 Claude Code / Codex CLI / Antigravity CLI 会话在任意时刻所处的状态：运行中、待确认、轮到你、已完成、异常中止、空闲。宠物的行为动画由它驱动。
+一个 Claude Code / Codex CLI / Antigravity CLI / Antigravity App 会话在任意时刻所处的状态：运行中、待确认、轮到你、已完成、异常中止、空闲。宠物的行为动画由它驱动。
 _Avoid_: 进度、阶段
 
 **运行中 (Running)**:
@@ -93,9 +93,9 @@ ESP-Mosaico 挂载多功能交互模块（`0x16`）后，通过顶部 4 颗 WS28
 _Avoid_: 氛围灯、跑马灯、RGB 装饰
 
 **已阅 (Acknowledged)**:
-用户把某会话的终端切到前台这一动作，视为已经看到了该会话的结果。已完成与异常中止在已阅后转为空闲；轮到你不适用已阅——看到了问题不等于回答了问题。
+用户把某会话的终端（或 Antigravity App 窗口）切到前台这一动作，视为已经看到了该会话的结果。已完成与异常中止在已阅后转为空闲；轮到你不适用已阅——看到了问题不等于回答了问题。
 _Avoid_: 确认（已被"待确认"占用，语义不同）、dismiss
 
 **前台静默 (Foreground Suppression)**:
-某会话自己的终端标签页位于前台时，该会话的状态转移不发出叫声的规则。用户正在看着，就不出声；被静默的叫声就此消失，不在事后补发。宠物的动画不受此规则影响，始终如实反映状态。其他会话的叫声照常。
+某会话自己的终端标签页（或 Antigravity App 窗口）位于前台时，该会话的状态转移不发出叫声的规则。用户正在看着，就不出声；被静默的叫声就此消失，不在事后补发。宠物的动画不受此规则影响，始终如实反映状态。其他会话的叫声照常。
 _Avoid_: 免打扰（那是系统级勿扰模式，不是这个规则）
