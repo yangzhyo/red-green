@@ -78,7 +78,7 @@ terminal_title = ["thread-id", "activity", "thread-name", "project-name"]
 
 已验证 **Antigravity CLI (`agy`) 1.5.18 / 1.5.19 / 1.5.28** 与 **Antigravity App 2.39.0**（两者共用 `Antigravity` 来源与账号用量，互不冲突，ESP-Mosaico 无需改固件）：
 - **Antigravity CLI**：终端聚焦、已阅与前台静默沿用 Apple Terminal、Ghostty 1.3+ 与 tmux 通路；宠物按项目分配皮肤，退出或关窗后 1.5 秒内自动离场；账号用量随 `statusLine` 实时采集；电纸书（Nomad 与第 10 代 Kindle）支持阅读、跟随更新与当前存活会话回复。
-- **Antigravity App**：顶层会话活跃入场（自动忽略子代理与 Antigravity IDE），点击宠物激活 App 窗口，按 App 窗口级生效前台静默与已完成/异常中止的已阅（轮到你不适用已阅）；原始空闲或已阅后连续 20 分钟无新活动自动离场，退出 App 后 1.5 秒内全部离场。有 App 宠物在场时通过官方 `agy usage --json` 每 60 秒刷新账号用量（与同账号 CLI 不重复计入；未装/未登录 `agy` 时显示未知 `?`）。开启局域网会话共享后，App 会话作为只读可读会话出现在 Nomad 与第 10 代 Kindle 列表中并随新内容自动更新（首期不含电纸书回复、历史会话浏览与继续对话）。
+- **Antigravity App**：顶层会话活跃入场（自动忽略子代理与 Antigravity IDE），有工作区时按项目锚定名牌与皮肤，无工作区对话回退使用对话标题（未生成标题时暂用 `Antigravity`）；点击宠物激活 App 窗口，按 App 窗口级生效前台静默与已完成/异常中止的已阅（轮到你不适用已阅）；原始空闲或已阅后连续 20 分钟无新活动自动离场，退出 App 后 1.5 秒内全部离场。有 App 宠物在场时通过官方 `agy usage --json` 每 60 秒刷新账号用量（与同账号 CLI 不重复计入；未装/未登录 `agy` 时显示未知 `?`）。开启局域网会话共享后，App 会话作为只读可读会话出现在 Nomad 与第 10 代 Kindle 列表中并随新内容自动更新（首期不含电纸书回复、历史会话浏览与继续对话）。
 
 限制：Antigravity IDE、`agy -p` 非交互模式与 `agy acp` 编辑器后端不在支持范围；CLI 的 `statusLine` 受 300ms 节流约束；App 为单窗口且无公开按会话深度链接，点击宠物仅激活窗口且并行多会话按 App 窗口级静默与已阅；App 的普通命令/文件权限弹窗与产物评审暂无可靠本地确认信号（期间保持运行中，`ask_question` 弹窗可正常进入待确认并同步 Mosaico 卡片）；App 账号用量采集依赖本机安装并登录同账号的 `agy` CLI。恢复安装前配置可使用自动生成的 `.red-green-时间戳.bak` 备份，或移除 `settings.json` 中的对应槽位、`hooks.json` 中的 `"red-green"` 条目并删除 `~/.gemini/antigravity-cli/red-green-status.sh`。
 

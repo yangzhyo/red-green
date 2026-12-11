@@ -16,6 +16,7 @@ import {
   nextSessionState,
   normalizeQuota,
   opaqueAccountId,
+  resolveAppProject,
   resolveAppTranscriptPath,
   resolveTranscriptPath,
 } from "../../hooks/antigravity-state.mjs";
@@ -524,6 +525,32 @@ test("Antigravity App 完整生命周期、子代理过滤、阅读映射与 she
     });
     assert.equal(ideOut.trim(), '{"decision":"allow"}');
     assert.equal(fs.existsSync(path.join(dir, "antigravity-app-ide-fast.json")), false);
+
+    // 7. 无工作区对话名牌回退：无标题暂用 Antigravity -> 生成标题后升级锚定 -> 后续不漂移，且限制 UTF-8 字节数与控制字符
+    const noWsCid = "dddddddd-4444-4444-8444-dddddddddddd";
+    let dynamicTitle = "";
+    const noWsStep = (kind, payload) =>
+      handleEvent(kind, payload, {
+        dir,
+        homeDir: home,
+        processContext: { agyPid: null, appPid: 6653, tty: "" },
+        appSummaryLookup: () => ({ isSubagent: false, title: dynamicTitle, workspacePath: "" }),
+        now: new Date((t += 1000)),
+      });
+    const noWsFile = path.join(dir, `antigravity-app-${noWsCid}.json`);
+    const noWsTranscript = path.join(home, ".gemini/antigravity/brain", noWsCid, "transcript.jsonl");
+    noWsStep("sessionstart", { conversationId: noWsCid, transcriptPath: noWsTranscript, cwd: "" });
+    assert.equal(JSON.parse(fs.readFileSync(noWsFile, "utf8")).project, "Antigravity");
+    dynamicTitle = "AI Text-To-Image Model Version";
+    noWsStep("preinvocation", { conversationId: noWsCid, transcriptPath: noWsTranscript, cwd: "" });
+    assert.equal(JSON.parse(fs.readFileSync(noWsFile, "utf8")).project, "AI Text-To-Image Model Version");
+    dynamicTitle = "Later Renamed Title";
+    noWsStep("stop", { conversationId: noWsCid, transcriptPath: noWsTranscript, terminationReason: "NO_TOOL_CALL" });
+    assert.equal(JSON.parse(fs.readFileSync(noWsFile, "utf8")).project, "AI Text-To-Image Model Version");
+
+    const longCjk = resolveAppProject({ cwd: "", title: "测\n试\t" + "字".repeat(60), prev: null });
+    assert.ok(Buffer.byteLength(longCjk, "utf8") <= 120);
+    assert.equal(/[\u0000-\u001f\u007f]/.test(longCjk), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(home, { recursive: true, force: true });

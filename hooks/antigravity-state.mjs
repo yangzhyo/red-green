@@ -833,6 +833,36 @@ function projectName(cwd) {
   return path.basename(cwd) || "?";
 }
 
+function sanitizeProjectTitle(title, maxBytes = 120) {
+  if (typeof title !== "string") return "";
+  const clean = title.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  let out = "";
+  let bytes = 0;
+  for (const ch of clean) {
+    const len = Buffer.byteLength(ch, "utf8");
+    if (bytes + len > maxBytes) break;
+    out += ch;
+    bytes += len;
+  }
+  return out.trim();
+}
+
+export function resolveAppProject({ cwd, title, prev }) {
+  const prevProject = typeof prev?.project === "string" ? prev.project.trim() : "";
+  const isPlaceholder = !prevProject || prevProject === "?" || prevProject === "Antigravity";
+  if (!isPlaceholder) {
+    return prevProject;
+  }
+  if (cwd) {
+    const fromDir = projectName(cwd);
+    if (fromDir && fromDir !== "?") return fromDir;
+  }
+  const fromTitle = sanitizeProjectTitle(title);
+  if (fromTitle) return fromTitle;
+  return "Antigravity";
+}
+
 function atomicWrite(filePath, content, mode = 0o600) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
@@ -1115,7 +1145,7 @@ function handleAppHook(kind, payload, { dir, homeDir, now, nowIso, ctx, appSumma
       summary?.workspacePath ||
       prev?.cwd ||
       "";
-    const project = prev?.project && prev.project !== "?" ? prev.project : projectName(cwd);
+    const project = resolveAppProject({ cwd, title: transition.title, prev });
     const appPid = ctx?.appPid || prev?.app_pid || null;
 
     const next = {

@@ -181,7 +181,7 @@ Claude 的会话文件由 hooks 写，用量文件由 status line 脚本写，ap
 
 基线为 **Antigravity App 2.39.0**（`com.google.antigravity`，数据目录 `~/.gemini/antigravity/`），与 Antigravity CLI 共用 `source: "antigravity"` 来源与 `~/.gemini/config/hooks.json` 的 `"red-green"` 条目，继续忽略 Antigravity IDE（`~/.gemini/antigravity-ide/`）。
 
-- **会话身份与子代理过滤**：钩子入口识别 `/.gemini/antigravity/` 路径后，只读查询 `~/.gemini/antigravity/conversation_summaries.db`（与 `conversation_parents`）过滤 `nesting_depth > 0` 或存在父会话的子代理，仅跟踪顶层对话，并读取官方会话标题与工作区 URI 兜底。每个顶层会话写入 `~/.claude/session-status/antigravity-app-<conversation_id>.json`（`source: "antigravity"`、`client: "app"`、`session_id: "app-<conversation_id>"`、`app_pid`、`tty: "app:com.google.antigravity"`）；项目名首见按 Git 仓库根目录锚定。
+- **会话身份与子代理过滤**：钩子入口识别 `/.gemini/antigravity/` 路径后，只读查询 `~/.gemini/antigravity/conversation_summaries.db`（与 `conversation_parents`）过滤 `nesting_depth > 0` 或存在父会话的子代理，仅跟踪顶层对话，并读取官方会话标题与工作区 URI 兜底。每个顶层会话写入 `~/.claude/session-status/antigravity-app-<conversation_id>.json`（`source: "antigravity"`、`client: "app"`、`session_id: "app-<conversation_id>"`、`app_pid`、`tty: "app:com.google.antigravity"`）；有工作区时项目名首见按 Git 仓库根目录锚定，无工作区对话（`outside-of-project`）名牌优先取对话标题并锚定（标题未生成时暂用 `Antigravity`，限制 ≤120 UTF-8 字节以兼容 Mosaico 协议）。
 - **状态映射**：
   - `SessionStart` / `Stop:USER_CANCELED` → `idle`
   - `PreInvocation` / `PostToolUse:ask_question` → `running`（同回合多次 `PreInvocation` 保留原 `since`、不重写文件）
