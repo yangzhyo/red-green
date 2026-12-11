@@ -22,7 +22,7 @@ fallback() {
   exit 0
 }
 
-# 对不关心的表面在纯 bash 中短路，避免为 CLI 的 SessionStart/PreInvocation 或 IDE 额外拉起 Node.js。
+# 对非目标客户端在纯 bash 中短路，避免为 CLI 的 SessionStart/PreInvocation 或 IDE 额外拉起 Node.js。
 payload=""
 if [ "$mode" = "hook" ] && [ "${RED_GREEN_AGY_ALLOW_ANY_PATH:-}" != "1" ]; then
   payload=$(cat)

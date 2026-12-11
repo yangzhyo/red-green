@@ -6,7 +6,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import {
   ANTIGRAVITY_APP_TARGET,
-  classifySurface,
+  classifyClient,
   extractLastAssistantText,
   extractLastPendingTool,
   handleEvent,
@@ -186,7 +186,7 @@ test("六种状态转换、ask_question 保护、Stop/statusLine 乱序竞态与
     // 9. IDE 钩子直接忽略；无 tty 的 headless -p 钩子直接忽略
     assert.equal(isCliTranscriptPath("/Users/u/.gemini/antigravity/brain/x/transcript.jsonl", ""), false);
     assert.equal(isAppTranscriptPath("/Users/u/.gemini/antigravity/brain/x/transcript.jsonl", ""), true);
-    assert.equal(classifySurface("/Users/u/.gemini/antigravity-ide/brain/x/transcript.jsonl", ""), "other");
+    assert.equal(classifyClient("/Users/u/.gemini/antigravity-ide/brain/x/transcript.jsonl", ""), "other");
     assert.equal(isCliTranscriptPath("/Users/u/.gemini/antigravity-ide/brain/x/transcript.jsonl", ""), false);
     const ignoredIde = handleEvent(
       "stop",

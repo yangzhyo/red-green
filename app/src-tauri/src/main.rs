@@ -798,7 +798,14 @@ fn start_antigravity_usage_poller(app: AppHandle) {
                 s["source"].as_str() == Some("antigravity")
                     && !red_green::antigravity::is_app_session(s)
             });
-            if !has_app {
+            let cli_file_present = has_cli
+                && std::fs::read_to_string(status_dir().join(ANTIGRAVITY_USAGE_FILE))
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    .is_some();
+            // 当无 App 会话，或存活 CLI 已维护 antigravity-usage.json 时，清空内存轮询快照并让 CLI 权威快照生效，
+            // 避免 CLI 数值未变超过 60s 时触发多余轮询、重置额度组选中项或因瞬时失败把 CLI 有效用量覆盖成未知。
+            if !has_app || cli_file_present {
                 last_poll = None;
                 let cleared = {
                     let mut guard = ANTIGRAVITY_APP_USAGE
@@ -816,31 +823,23 @@ fn start_antigravity_usage_poller(app: AppHandle) {
                 }
             } else if last_poll.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
                 let now_sec = red_green::antigravity::now_unix_secs();
-                let cli_file_fresh = has_cli
-                    && std::fs::read_to_string(status_dir().join(ANTIGRAVITY_USAGE_FILE))
-                        .ok()
-                        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                        .and_then(|v| v["updated_at"].as_i64())
-                        .is_some_and(|ts| now_sec - ts < 55);
-                if !cli_file_fresh {
-                    let prev_effective = read_usage();
-                    let next = red_green::antigravity::poll_agy_usage(now_sec).unwrap_or_else(
-                        || serde_json::json!({"updated_at": now_sec, "groups": []}),
-                    );
-                    {
-                        let mut guard = ANTIGRAVITY_APP_USAGE
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        *guard = next;
-                    }
-                    let next_effective = read_usage();
-                    let changed = prev_effective["antigravity"]["groups"]
-                        != next_effective["antigravity"]["groups"]
-                        || prev_effective["antigravity"]["account_id"]
-                            != next_effective["antigravity"]["account_id"];
-                    if changed {
-                        let _ = app.emit("usage-changed", next_effective);
-                    }
+                let prev_effective = read_usage();
+                let next = red_green::antigravity::poll_agy_usage(now_sec).unwrap_or_else(|| {
+                    serde_json::json!({"updated_at": now_sec, "groups": []})
+                });
+                {
+                    let mut guard = ANTIGRAVITY_APP_USAGE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *guard = next;
+                }
+                let next_effective = read_usage();
+                let changed = prev_effective["antigravity"]["groups"]
+                    != next_effective["antigravity"]["groups"]
+                    || prev_effective["antigravity"]["account_id"]
+                        != next_effective["antigravity"]["account_id"];
+                if changed {
+                    let _ = app.emit("usage-changed", next_effective);
                 }
                 last_poll = Some(std::time::Instant::now());
             }

@@ -356,7 +356,7 @@ impl LiveSource {
                     Some("antigravity") => {
                         let is_app = crate::antigravity::is_app_session(&session);
                         let prefix = if is_app {
-                            "antigravity-app-"
+                            crate::antigravity::APP_READER_PREFIX
                         } else {
                             "antigravity-"
                         };
@@ -364,7 +364,9 @@ impl LiveSource {
                             .as_str()
                             .filter(|s| !s.is_empty())
                             .or_else(|| {
-                                let raw = sid.strip_prefix("app-").unwrap_or(sid);
+                                let raw = sid
+                                    .strip_prefix(crate::antigravity::APP_SESSION_PREFIX)
+                                    .unwrap_or(sid);
                                 self.mapping(&format!("{prefix}{raw}"))
                                     .is_some()
                                     .then_some(raw)
@@ -548,7 +550,7 @@ impl Source for LiveSource {
         text: &str,
         admit: impl FnOnce() -> Result<(), u16>,
     ) -> Result<(), u16> {
-        if key.starts_with("antigravity-app-") {
+        if crate::antigravity::is_app_reader_key(key) {
             return Err(405);
         }
         if let Some(cid) = key.strip_prefix("antigravity-") {

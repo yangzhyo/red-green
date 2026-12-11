@@ -1,12 +1,18 @@
-use serde_json::{json, Value};
+pub mod usage;
+
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use usage::{find_agy_bin, merge_usage_snapshots, parse_agy_usage_json, poll_agy_usage};
+
 pub const APP_BUNDLE_ID: &str = "com.google.antigravity";
 pub const APP_TARGET: &str = "app:com.google.antigravity";
+pub const APP_SESSION_PREFIX: &str = "app-";
+pub const APP_READER_PREFIX: &str = "antigravity-app-";
 pub const DEFAULT_APP_IDLE_TIMEOUT_SECS: i64 = 20 * 60;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,7 +45,7 @@ struct AppAckTracker {
 impl AppAckTracker {
     fn record_acknowledged(&mut self, ack: &HashMap<String, Value>, now_sec: i64) {
         for (sid, since) in ack {
-            if !sid.starts_with("antigravity-app-") {
+            if !is_app_reader_key(sid) {
                 continue;
             }
             match self.acked.get(sid) {
@@ -84,6 +90,14 @@ impl AppAckTracker {
     }
 }
 
+struct LivenessContext<'a> {
+    procs: &'a HashMap<u32, LiveProc>,
+    app_running: Option<bool>,
+    check_procs: bool,
+    now_sec: i64,
+    idle_timeout_secs: i64,
+}
+
 static APP_ACK_TRACKER: LazyLock<Mutex<AppAckTracker>> =
     LazyLock::new(|| Mutex::new(AppAckTracker::default()));
 
@@ -110,12 +124,23 @@ pub fn record_app_acknowledged(ack: &HashMap<String, Value>) {
         .record_acknowledged(ack, now);
 }
 
+pub fn is_app_reader_key(key: &str) -> bool {
+    key.starts_with(APP_READER_PREFIX)
+}
+
 pub fn is_app_session(session: &Value) -> bool {
     session["source"].as_str() == Some("antigravity")
         && (session["client"].as_str() == Some("app")
             || session["session_id"]
                 .as_str()
-                .is_some_and(|s| s.starts_with("app-")))
+                .is_some_and(|s| s.starts_with(APP_SESSION_PREFIX)))
+}
+
+fn session_pid(session: &Value, field: &str) -> Option<u32> {
+    session[field]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&p| p > 0)
 }
 
 fn is_agy_comm(comm: &str) -> bool {
@@ -173,7 +198,10 @@ pub fn parse_rfc3339_utc_secs(raw: &str) -> Option<i64> {
     }
     let offset_secs: i64 = if rest == "Z" || rest == "z" {
         0
-    } else if rest.len() == 6 && matches!(rest.as_bytes()[0], b'+' | b'-') && rest.as_bytes()[3] == b':' {
+    } else if rest.len() == 6
+        && matches!(rest.as_bytes()[0], b'+' | b'-')
+        && rest.as_bytes()[3] == b':'
+    {
         let sign = if rest.as_bytes()[0] == b'+' { 1 } else { -1 };
         let oh: i64 = rest[1..3].parse().ok()?;
         let om: i64 = rest[4..6].parse().ok()?;
@@ -277,12 +305,8 @@ fn is_any_antigravity_app_running() -> bool {
 
 fn filter_with_state(
     sessions: Vec<Value>,
-    procs: &HashMap<u32, LiveProc>,
-    app_running: Option<bool>,
-    check_procs: bool,
+    ctx: &LivenessContext<'_>,
     tracker: &mut AppAckTracker,
-    now_sec: i64,
-    idle_timeout_secs: i64,
 ) -> Vec<Value> {
     sessions
         .into_iter()
@@ -291,20 +315,16 @@ fn filter_with_state(
                 return true;
             }
             if is_app_session(session) {
-                if check_procs {
-                    if let Some(app_pid) = session["app_pid"]
-                        .as_u64()
-                        .and_then(|v| u32::try_from(v).ok())
-                        .filter(|&p| p > 0)
-                    {
-                        let alive = procs
+                if ctx.check_procs {
+                    if let Some(app_pid) = session_pid(session, "app_pid") {
+                        let alive = ctx
+                            .procs
                             .get(&app_pid)
                             .is_some_and(|proc| is_app_comm(&proc.comm));
                         if !alive {
                             return false;
                         }
-                    } else if session["check_app_running"] == true
-                        && app_running != Some(true)
+                    } else if session["check_app_running"] == true && ctx.app_running != Some(true)
                     {
                         return false;
                     }
@@ -316,22 +336,18 @@ fn filter_with_state(
                     &full_sid,
                     state,
                     &session["since"],
-                    now_sec,
-                    idle_timeout_secs,
+                    ctx.now_sec,
+                    ctx.idle_timeout_secs,
                 );
             }
-            if !check_procs {
+            if !ctx.check_procs {
                 return true;
             }
-            let Some(pid) = session["pid"]
-                .as_u64()
-                .and_then(|v| u32::try_from(v).ok())
-                .filter(|&p| p > 0)
-            else {
+            let Some(pid) = session_pid(session, "pid") else {
                 // 隔离验证注入的假会话文件不带 pid 时直接放行。
                 return true;
             };
-            let Some(proc) = procs.get(&pid) else {
+            let Some(proc) = ctx.procs.get(&pid) else {
                 return false;
             };
             if !is_agy_comm(&proc.comm) {
@@ -360,20 +376,12 @@ pub fn filter_alive(sessions: Vec<Value>) -> Vec<Value> {
                 continue;
             }
             if is_app_session(s) {
-                if let Some(p) = s["app_pid"]
-                    .as_u64()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .filter(|&p| p > 0)
-                {
+                if let Some(p) = session_pid(s, "app_pid") {
                     pids.insert(p);
                 } else if s["check_app_running"] == true {
                     need_any_app = true;
                 }
-            } else if let Some(p) = s["pid"]
-                .as_u64()
-                .and_then(|v| u32::try_from(v).ok())
-                .filter(|&p| p > 0)
-            {
+            } else if let Some(p) = session_pid(s, "pid") {
                 pids.insert(p);
             }
         }
@@ -383,21 +391,17 @@ pub fn filter_alive(sessions: Vec<Value>) -> Vec<Value> {
     } else {
         query_live_processes(&pids)
     };
-    let app_running = need_any_app.then(is_any_antigravity_app_running);
-    let now_sec = now_unix_secs();
-    let timeout_secs = app_idle_timeout_secs();
+    let ctx = LivenessContext {
+        procs: &procs,
+        app_running: need_any_app.then(is_any_antigravity_app_running),
+        check_procs,
+        now_sec: now_unix_secs(),
+        idle_timeout_secs: app_idle_timeout_secs(),
+    };
     let mut tracker = APP_ACK_TRACKER
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    filter_with_state(
-        sessions,
-        &procs,
-        app_running,
-        check_procs,
-        &mut tracker,
-        now_sec,
-        timeout_secs,
-    )
+    filter_with_state(sessions, &ctx, &mut tracker)
 }
 
 /// 校验指定 PID 是否仍是对应 tty 上处于前台交互态（非 Ctrl-Z 挂起/后台）的 Antigravity CLI 进程。
@@ -438,197 +442,6 @@ pub fn validate_reply_text(text: &str) -> Result<String, u16> {
     Ok(normalized)
 }
 
-fn bucket_duration_minutes(window: Option<&str>, id: &str) -> Option<i64> {
-    match window.unwrap_or("").trim().to_ascii_lowercase().as_str() {
-        "5h" => return Some(300),
-        "weekly" | "7d" => return Some(10_080),
-        "daily" | "24h" | "1d" => return Some(1440),
-        _ => {}
-    }
-    let lower = id.to_ascii_lowercase();
-    if lower.ends_with("-5h") {
-        return Some(300);
-    }
-    if lower.ends_with("-weekly") || lower.ends_with("-7d") {
-        return Some(10_080);
-    }
-    if lower.ends_with("-daily") || lower.ends_with("-24h") || lower.ends_with("-1d") {
-        return Some(1440);
-    }
-    if let Some((_, suffix)) = lower.rsplit_once('-') {
-        if let Some(h) = suffix.strip_suffix('h').and_then(|v| v.parse::<i64>().ok()) {
-            return Some(h * 60);
-        }
-        if let Some(d) = suffix.strip_suffix('d').and_then(|v| v.parse::<i64>().ok()) {
-            return Some(d * 1440);
-        }
-        if let Some(m) = suffix.strip_suffix('m').and_then(|v| v.parse::<i64>().ok()) {
-            return Some(m);
-        }
-    }
-    None
-}
-
-fn usage_group_meta(raw_name: &str, buckets: &[Value]) -> (String, String, u8) {
-    let first_id = buckets
-        .first()
-        .and_then(|b| b["id"].as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let lower_name = raw_name.trim().to_ascii_lowercase();
-    if first_id.starts_with("gemini-") || lower_name.starts_with("gemini") {
-        return ("gemini".into(), "Gemini".into(), 0);
-    }
-    if first_id.starts_with("3p-")
-        || lower_name.contains("claude")
-        || lower_name.contains("gpt")
-    {
-        return ("3p".into(), "Claude / GPT".into(), 1);
-    }
-    let key = first_id
-        .split('-')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("antigravity")
-        .to_owned();
-    let label = if raw_name.trim().is_empty() {
-        "Antigravity".to_owned()
-    } else {
-        raw_name.trim().to_owned()
-    };
-    (key, label, 2)
-}
-
-/// 将 `agy usage --json` 输出归一化为与 `antigravity-usage.json` 一致的账号级额度组快照。
-pub fn parse_agy_usage_json(raw: &str, now_sec: i64) -> Option<Value> {
-    let parsed: Value = serde_json::from_str(raw.trim()).ok()?;
-    if parsed["status"].as_str() != Some("SUCCESS") {
-        return None;
-    }
-    let raw_groups = parsed["command"]["data"]["groups"].as_array()?;
-    let mut grouped: Vec<(u8, String, Value)> = Vec::new();
-    for g in raw_groups {
-        let Some(buckets) = g["buckets"].as_array() else {
-            continue;
-        };
-        let (prefix, label, order) = usage_group_meta(g["name"].as_str().unwrap_or(""), buckets);
-        let mut windows: Vec<(i64, String, Value)> = Vec::new();
-        for b in buckets {
-            if b["disabled"].as_bool() == Some(true) {
-                continue;
-            }
-            let key = b["id"].as_str().unwrap_or("primary").to_owned();
-            let duration_minutes = bucket_duration_minutes(b["window"].as_str(), &key);
-            let used_percentage = b["remaining_fraction"]
-                .as_f64()
-                .filter(|r| r.is_finite() && (0.0..=1.0).contains(r))
-                .map(|r| (((1.0 - r) * 100.0) * 100.0).round() / 100.0)
-                .map(|v| v.clamp(0.0, 100.0));
-            let resets_at = b["reset_time"]
-                .as_str()
-                .and_then(parse_rfc3339_utc_secs)
-                .filter(|&ts| ts > 0);
-            windows.push((
-                duration_minutes.unwrap_or(i64::MAX),
-                key.clone(),
-                json!({
-                    "key": key,
-                    "used_percentage": used_percentage,
-                    "duration_minutes": duration_minutes,
-                    "resets_at": resets_at,
-                }),
-            ));
-        }
-        if windows.is_empty() {
-            continue;
-        }
-        windows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let rendered_windows: Vec<Value> = windows.into_iter().map(|(_, _, w)| w).collect();
-        grouped.push((
-            order,
-            prefix.clone(),
-            json!({
-                "id": format!("antigravity:agy-cli:{prefix}"),
-                "source": "antigravity",
-                "account_id": "agy-cli",
-                "label": label,
-                "windows": rendered_windows,
-            }),
-        ));
-    }
-    grouped.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let groups: Vec<Value> = grouped.into_iter().map(|(_, _, g)| g).collect();
-    Some(json!({
-        "updated_at": now_sec,
-        "account_id": "agy-cli",
-        "groups": groups,
-    }))
-}
-
-fn usage_updated_at(v: &Value) -> Option<i64> {
-    v["updated_at"].as_i64().or_else(|| {
-        v["updated_at"]
-            .as_str()
-            .and_then(parse_rfc3339_utc_secs)
-    })
-}
-
-/// 合并 CLI 写入的 `antigravity-usage.json` 与 App 侧 `agy usage --json` 轮询快照：
-/// 取更新时间较新的一份，避免双端共存或账号切换时覆盖新数据。
-pub fn merge_usage_snapshots(file_usage: Value, polled_usage: Value) -> Value {
-    match (file_usage.is_null(), polled_usage.is_null()) {
-        (true, true) => Value::Null,
-        (false, true) => file_usage,
-        (true, false) => polled_usage,
-        (false, false) => {
-            let f_ts = usage_updated_at(&file_usage).unwrap_or(i64::MIN);
-            let p_ts = usage_updated_at(&polled_usage).unwrap_or(i64::MIN);
-            if p_ts > f_ts {
-                polled_usage
-            } else {
-                file_usage
-            }
-        }
-    }
-}
-
-pub fn find_agy_bin() -> Option<PathBuf> {
-    if let Some(custom) = std::env::var_os("RED_GREEN_AGY_BIN") {
-        let p = PathBuf::from(custom);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let mut candidates = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(PathBuf::from(home).join(".local/bin/agy"));
-    }
-    candidates.push(PathBuf::from("/opt/homebrew/bin/agy"));
-    candidates.push(PathBuf::from("/usr/local/bin/agy"));
-    for path in candidates {
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    if Command::new("agy")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
-        return Some(PathBuf::from("agy"));
-    }
-    None
-}
-
-pub fn poll_agy_usage(now_sec: i64) -> Option<Value> {
-    let bin = find_agy_bin()?;
-    let out = Command::new(bin).args(["usage", "--json"]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_agy_usage_json(&String::from_utf8_lossy(&out.stdout), now_sec)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,7 +462,10 @@ mod tests {
             parse_rfc3339_utc_secs("2026-12-11T15:21:44+08:00"),
             Some(1_796_973_704)
         );
-        assert_eq!(parse_rfc3339_utc_secs("2024-02-29T00:00:00Z"), Some(1_709_164_800));
+        assert_eq!(
+            parse_rfc3339_utc_secs("2024-02-29T00:00:00Z"),
+            Some(1_709_164_800)
+        );
         assert_eq!(parse_rfc3339_utc_secs("2025-02-29T00:00:00Z"), None);
         assert_eq!(parse_rfc3339_utc_secs("not-a-time"), None);
     }
@@ -719,8 +535,14 @@ mod tests {
             json!({"session_id":"app-injected","source":"antigravity","client":"app","state":"completed","since":"2026-12-11T06:00:00Z"}),
         ];
         let mut tracker = AppAckTracker::default();
-        let now = parse_rfc3339_utc_secs("2026-12-11T07:30:00Z").unwrap();
-        let kept: Vec<_> = filter_with_state(sessions, &procs, Some(true), true, &mut tracker, now, 1200)
+        let ctx = LivenessContext {
+            procs: &procs,
+            app_running: Some(true),
+            check_procs: true,
+            now_sec: parse_rfc3339_utc_secs("2026-12-11T07:30:00Z").unwrap(),
+            idle_timeout_secs: 1200,
+        };
+        let kept: Vec<_> = filter_with_state(sessions, &ctx, &mut tracker)
             .into_iter()
             .map(|s| s["session_id"].as_str().unwrap().to_owned())
             .collect();
@@ -730,22 +552,31 @@ mod tests {
     #[test]
     fn app_sessions_expire_only_when_raw_idle_or_acked_without_resurrection() {
         let mut tracker = AppAckTracker::default();
+        let empty = HashMap::new();
         let t0 = parse_rfc3339_utc_secs("2026-12-11T07:00:00Z").unwrap();
         let idle_old = json!({"session_id":"app-idle","source":"antigravity","client":"app","state":"idle","since":"2026-12-11T07:00:00Z"});
         let completed = json!({"session_id":"app-done","source":"antigravity","client":"app","state":"completed","since":"2026-12-11T07:00:00Z"});
         let your_turn = json!({"session_id":"app-turn","source":"antigravity","client":"app","state":"your_turn","since":"2026-12-11T07:00:00Z"});
         let awaiting = json!({"session_id":"app-wait","source":"antigravity","client":"app","state":"awaiting","since":"2026-12-11T07:00:00Z"});
+        let make_ctx = |now_sec| LivenessContext {
+            procs: &empty,
+            app_running: None,
+            check_procs: false,
+            now_sec,
+            idle_timeout_secs: 20 * 60,
+        };
 
         // 25 分钟后：raw idle 离场；未已阅 completed、your_turn、awaiting 全部保留
         let t25 = t0 + 25 * 60;
         let kept: Vec<_> = filter_with_state(
-            vec![idle_old, completed.clone(), your_turn.clone(), awaiting.clone()],
-            &HashMap::new(),
-            None,
-            false,
+            vec![
+                idle_old,
+                completed.clone(),
+                your_turn.clone(),
+                awaiting.clone(),
+            ],
+            &make_ctx(t25),
             &mut tracker,
-            t25,
-            20 * 60,
         )
         .into_iter()
         .map(|s| s["session_id"].as_str().unwrap().to_owned())
@@ -758,73 +589,35 @@ mod tests {
             t25,
         );
         assert_eq!(
-            filter_with_state(vec![completed.clone()], &HashMap::new(), None, false, &mut tracker, t25 + 10 * 60, 20 * 60).len(),
+            filter_with_state(
+                vec![completed.clone()],
+                &make_ctx(t25 + 10 * 60),
+                &mut tracker
+            )
+            .len(),
             1
         );
         assert_eq!(
-            filter_with_state(vec![completed.clone()], &HashMap::new(), None, false, &mut tracker, t25 + 20 * 60, 20 * 60).len(),
+            filter_with_state(
+                vec![completed.clone()],
+                &make_ctx(t25 + 20 * 60),
+                &mut tracker
+            )
+            .len(),
             0
         );
         // 即使 manager 清理宠物后发来空 acknowledged，同一 since 也不复活
         tracker.record_acknowledged(&HashMap::new(), t25 + 21 * 60);
         assert_eq!(
-            filter_with_state(vec![completed], &HashMap::new(), None, false, &mut tracker, t25 + 21 * 60, 20 * 60).len(),
+            filter_with_state(vec![completed], &make_ctx(t25 + 21 * 60), &mut tracker).len(),
             0
         );
         // 新回合改变 since 后立刻复活
         let revived = json!({"session_id":"app-done","source":"antigravity","client":"app","state":"running","since":"2026-12-11T08:00:00Z"});
         assert_eq!(
-            filter_with_state(vec![revived], &HashMap::new(), None, false, &mut tracker, t25 + 22 * 60, 20 * 60).len(),
+            filter_with_state(vec![revived], &make_ctx(t25 + 22 * 60), &mut tracker).len(),
             1
         );
-    }
-
-    #[test]
-    fn parses_agy_usage_json_and_merges_by_freshness() {
-        let raw = r#"{
-            "status":"SUCCESS",
-            "command":{
-                "name":"usage",
-                "data":{
-                    "groups":[
-                        {
-                            "name":"Claude and GPT models",
-                            "buckets":[
-                                {"id":"3p-weekly","window":"weekly","remaining_fraction":1},
-                                {"id":"3p-5h","window":"5h","remaining_fraction":1}
-                            ]
-                        },
-                        {
-                            "name":"Gemini Models",
-                            "buckets":[
-                                {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.404448,"reset_time":"2026-12-13T02:30:54Z"},
-                                {"id":"gemini-5h","window":"5h","remaining_fraction":0.848259,"reset_time":"2026-12-11T07:21:44Z"}
-                            ]
-                        }
-                    ]
-                }
-            }
-        }"#;
-        let parsed = parse_agy_usage_json(raw, 1_796_970_000).unwrap();
-        assert_eq!(parsed["groups"].as_array().unwrap().len(), 2);
-        assert_eq!(parsed["groups"][0]["label"], "Gemini");
-        assert_eq!(parsed["groups"][0]["windows"][0]["key"], "gemini-5h");
-        assert_eq!(parsed["groups"][0]["windows"][0]["used_percentage"], 15.17);
-        assert_eq!(parsed["groups"][0]["windows"][0]["duration_minutes"], 300);
-        assert_eq!(
-            parsed["groups"][0]["windows"][0]["resets_at"],
-            parse_rfc3339_utc_secs("2026-12-11T07:21:44Z").unwrap()
-        );
-        assert_eq!(parsed["groups"][1]["label"], "Claude / GPT");
-        assert_eq!(parsed["groups"][1]["windows"][0]["key"], "3p-5h");
-        assert_eq!(parsed["groups"][1]["windows"][0]["used_percentage"], 0.0);
-        assert!(parsed["groups"][1]["windows"][0]["resets_at"].is_null());
-
-        let older = json!({"updated_at": 100, "groups": [{"id": "old"}]});
-        let newer = json!({"updated_at": 200, "groups": [{"id": "new"}]});
-        assert_eq!(merge_usage_snapshots(older.clone(), newer.clone()), newer);
-        assert_eq!(merge_usage_snapshots(newer.clone(), older), newer);
-        assert_eq!(merge_usage_snapshots(Value::Null, newer.clone()), newer);
     }
 
     #[test]

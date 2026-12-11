@@ -319,7 +319,7 @@ fn thread_document(
 
 pub(super) fn supports_reply(key: &str) -> bool {
     key.starts_with("codex-")
-        || (key.starts_with("antigravity-") && !key.starts_with("antigravity-app-"))
+        || (key.starts_with("antigravity-") && !crate::antigravity::is_app_reader_key(key))
 }
 
 fn handle(

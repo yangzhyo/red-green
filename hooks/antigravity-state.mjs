@@ -71,7 +71,7 @@ export function isAppTranscriptPath(transcriptPath, artifactDir) {
   return paths.some((p) => /(?:^|[\\/])\.gemini[\\/]antigravity(?:[\\/]|$)/.test(p));
 }
 
-export function classifySurface(transcriptPath, artifactDir) {
+export function classifyClient(transcriptPath, artifactDir) {
   if (isCliTranscriptPath(transcriptPath, artifactDir)) return "cli";
   if (isAppTranscriptPath(transcriptPath, artifactDir)) return "app";
   return "other";
@@ -79,6 +79,24 @@ export function classifySurface(transcriptPath, artifactDir) {
 
 export function validConversationId(id) {
   return typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id);
+}
+
+function validReaderKey(key) {
+  return typeof key === "string" && /^[A-Za-z0-9_-]{1,160}$/.test(key);
+}
+
+function firstExistingCandidate(candidates, exists) {
+  const seen = new Set();
+  for (const candidate of candidates) {
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    try {
+      if (path.isAbsolute(candidate) && exists(candidate)) return candidate;
+    } catch {
+      // ignore
+    }
+  }
+  return "";
 }
 
 // agy 1.5.18 的 statusLine 将 transcript_path 误指向 ~/.gemini/antigravity/brain/...，
@@ -104,17 +122,7 @@ export function resolveTranscriptPath(cid, reportedPath, homeDir = os.homedir(),
       candidates.push(expanded);
     }
   }
-  const seen = new Set();
-  for (const candidate of candidates) {
-    if (seen.has(candidate)) continue;
-    seen.add(candidate);
-    try {
-      if (path.isAbsolute(candidate) && exists(candidate)) return candidate;
-    } catch {
-      // ignore
-    }
-  }
-  return "";
+  return firstExistingCandidate(candidates, exists);
 }
 
 // Antigravity App 对话记录位于 ~/.gemini/antigravity/brain/<cid>/.system_generated/logs/transcript_full.jsonl。
@@ -134,17 +142,7 @@ export function resolveAppTranscriptPath(cid, reportedPath, homeDir = os.homedir
       candidates.push(expanded);
     }
   }
-  const seen = new Set();
-  for (const candidate of candidates) {
-    if (seen.has(candidate)) continue;
-    seen.add(candidate);
-    try {
-      if (path.isAbsolute(candidate) && exists(candidate)) return candidate;
-    } catch {
-      // ignore
-    }
-  }
-  return "";
+  return firstExistingCandidate(candidates, exists);
 }
 
 function workspaceUriToPath(rawUris) {
@@ -465,7 +463,7 @@ export function nextSessionState({
   prev,
   transcriptText = "",
   nowIso = new Date().toISOString(),
-  surface = "cli",
+  client = "cli",
   fallbackTitle = "",
 }) {
   // statusLine 中显式传入 conversation_id: ""（如执行 /clear 后）必须按清空处理，不能回退到旧会话 ID。
@@ -570,10 +568,10 @@ function buildStatusAwaiting({
     const opts = Array.isArray(first?.options)
       ? first.options.filter((o) => typeof o === "string" && o.trim()).slice(0, 4)
       : [];
-    const surfaceLabel = surface === "app" ? "Antigravity App" : "Antigravity CLI";
+    const clientLabel = client === "app" ? "Antigravity App" : "Antigravity CLI";
     const confirmBody = opts.length
       ? `${firstQ}\n${opts.map((o, idx) => `${idx + 1}. ${o}`).join("\n")}`
-      : firstQ || `${surfaceLabel} 正在等待你的选择`;
+      : firstQ || `${clientLabel} 正在等待你的选择`;
     return {
       conversation_id: cid,
       title,
@@ -844,7 +842,7 @@ function atomicWrite(filePath, content, mode = 0o600) {
 }
 
 function writeReaderMapping(dir, key, value) {
-  if (!validConversationId(key) || !value) return;
+  if (!validReaderKey(key) || !value) return;
   const readerDir = path.join(dir, ".reader");
   const mappingFile = path.join(readerDir, key);
   try {
@@ -1106,7 +1104,7 @@ function handleAppHook(kind, payload, { dir, homeDir, now, nowIso, ctx, appSumma
       prev,
       transcriptText,
       nowIso,
-      surface: "app",
+      client: "app",
       fallbackTitle: summary?.title || "",
     });
     if (!transition) return { written: false, reason: "ignored" };
@@ -1184,8 +1182,8 @@ export function handleEvent(kind, payload, opts = {}) {
     kind === "stop";
   const allowAny = opts.allowAnyPath ?? process.env.RED_GREEN_AGY_ALLOW_ANY_PATH === "1";
   if (isHook) {
-    const surface = classifySurface(payload?.transcriptPath, payload?.artifactDirectoryPath);
-    if (surface === "app") {
+    const client = classifyClient(payload?.transcriptPath, payload?.artifactDirectoryPath);
+    if (client === "app") {
       const ctx = opts.processContext ?? discoverProcessContext();
       return handleAppHook(kind, payload, {
         dir,
@@ -1200,7 +1198,7 @@ export function handleEvent(kind, payload, opts = {}) {
     if (kind === "sessionstart" || kind === "preinvocation") {
       return { written: false, reason: "non-app" };
     }
-    if (!allowAny && surface !== "cli") {
+    if (!allowAny && client !== "cli") {
       return { written: false, reason: "non-cli" };
     }
   }
