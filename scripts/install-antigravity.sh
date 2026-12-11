@@ -25,7 +25,7 @@ else
 fi
 if [ -n "$app_bundle" ]; then
   app_ver=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app_bundle/Contents/Info.plist" 2>/dev/null || echo "unknown")
-  echo "Antigravity App: $app_ver（$app_bundle）"
+  echo "Antigravity App: ${app_ver}（${app_bundle}）"
 fi
 
 mkdir -p "$HOME/.gemini/antigravity-cli" "$HOME/.gemini/config" "$HOME/.claude/session-status"
