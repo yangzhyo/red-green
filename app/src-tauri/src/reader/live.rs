@@ -354,15 +354,22 @@ impl LiveSource {
                         (sid.to_owned(), "Codex CLI", None)
                     }
                     Some("antigravity") => {
+                        let is_app = crate::antigravity::is_app_session(&session);
+                        let prefix = if is_app {
+                            "antigravity-app-"
+                        } else {
+                            "antigravity-"
+                        };
                         let cid = session["conversation_id"]
                             .as_str()
                             .filter(|s| !s.is_empty())
                             .or_else(|| {
-                                self.mapping(&format!("antigravity-{sid}"))
+                                let raw = sid.strip_prefix("app-").unwrap_or(sid);
+                                self.mapping(&format!("{prefix}{raw}"))
                                     .is_some()
-                                    .then_some(sid)
+                                    .then_some(raw)
                             })?;
-                        let key = format!("antigravity-{cid}");
+                        let key = format!("{prefix}{cid}");
                         if !seen.insert(key.clone()) {
                             return None;
                         }
@@ -370,7 +377,12 @@ impl LiveSource {
                         if !path.is_absolute() || !path.is_file() {
                             return None;
                         }
-                        (key, "Antigravity CLI", Some(path))
+                        let source_label = if is_app {
+                            "Antigravity App"
+                        } else {
+                            "Antigravity CLI"
+                        };
+                        (key, source_label, Some(path))
                     }
                     _ => {
                         let path = PathBuf::from(self.mapping(sid)?);
@@ -536,6 +548,9 @@ impl Source for LiveSource {
         text: &str,
         admit: impl FnOnce() -> Result<(), u16>,
     ) -> Result<(), u16> {
+        if key.starts_with("antigravity-app-") {
+            return Err(405);
+        }
         if let Some(cid) = key.strip_prefix("antigravity-") {
             return self.send_antigravity_reply(key, cid, text, admit);
         }
@@ -1035,6 +1050,82 @@ mod tests {
         assert_eq!(source.send_reply("antigravity-cid-1", "hi", || Ok(())), Err(410));
         assert_eq!(source.messages("antigravity-unknown", ""), Err(UNAVAILABLE));
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn antigravity_app_readable_session_is_readonly_and_ends_with_410() {
+        let dir = std::env::temp_dir().join(format!(
+            "red-green-antigravity-app-reader-{}",
+            std::process::id()
+        ));
+        let reader_dir = dir.join(".reader");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&reader_dir).unwrap();
+        let transcript = dir.join("app_transcript_full.jsonl");
+        fs::write(
+            &transcript,
+            format!(
+                "{}\n{}\n",
+                json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\n帮我整理会议纪要\n</USER_REQUEST>"}),
+                json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"已经整理完毕。"})
+            ),
+        )
+        .unwrap();
+        fs::write(
+            reader_dir.join("antigravity-app-cid-app-1"),
+            format!("{}\n", transcript.display()),
+        )
+        .unwrap();
+
+        static APP_SESSIONS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+        *APP_SESSIONS.lock().unwrap() = vec![json!({
+            "session_id": "app-cid-app-1",
+            "source": "antigravity",
+            "client": "app",
+            "conversation_id": "cid-app-1",
+            "title": "会议纪要整理",
+            "project": "docs-repo",
+            "state": "completed",
+            "tty": "app:com.google.antigravity",
+            "since": "2026-12-11T07:00:00Z"
+        })];
+
+        let mut source = LiveSource::new(
+            || APP_SESSIONS.lock().unwrap().clone(),
+            dir.clone(),
+            dir.join("unused.sock"),
+        );
+        let list = source.sessions();
+        let rows = list.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["key"], "antigravity-app-cid-app-1");
+        assert_eq!(rows[0]["source"], "Antigravity App");
+        assert_eq!(rows[0]["title"], "会议纪要整理");
+        assert_eq!(rows[0]["project"], "docs-repo");
+
+        assert!(!super::super::server::supports_reply("antigravity-app-cid-app-1"));
+        assert!(super::super::server::supports_reply("antigravity-cid-1"));
+
+        let nomad = source.messages("antigravity-app-cid-app-1", "").unwrap();
+        assert_eq!(nomad["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(nomad["messages"][0]["role"], "user");
+        assert_eq!(nomad["messages"][0]["text"], "帮我整理会议纪要");
+        assert_eq!(nomad["messages"][1]["text"], "已经整理完毕。");
+        let kindle = source
+            .kindle_messages("antigravity-app-cid-app-1", "")
+            .unwrap();
+        assert_eq!(kindle["messages"].as_array().unwrap().len(), 2);
+
+        // App 会话首期只读，拒绝电纸书回复（405）
+        assert_eq!(
+            source.send_reply("antigravity-app-cid-app-1", "继续", || panic!("405 不应消费凭据")),
+            Err(405)
+        );
+
+        // 会话离场后返回 410
+        APP_SESSIONS.lock().unwrap().clear();
+        assert_eq!(source.messages("antigravity-app-cid-app-1", ""), Err(410));
         let _ = fs::remove_dir_all(dir);
     }
 }

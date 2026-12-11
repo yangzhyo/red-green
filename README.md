@@ -41,7 +41,7 @@
 ```sh
 ./install.sh                       # Claude Code：装 hooks 与 status line
 ./scripts/install-codex.sh         # Codex CLI：一次性配置原生标题（可只装所需来源）
-./scripts/install-antigravity.sh   # Antigravity CLI：一次性配置 statusLine 与极简 hooks
+./scripts/install-antigravity.sh   # Antigravity CLI / App：一次性配置 statusLine 与共享 hooks
 cd app && pnpm install             # 2. 前端依赖（仅 @tauri-apps/cli）
 ../scripts/install-app.sh          # 3. 构建 .app 装进 ~/Applications 并注册登录自启
 ```
@@ -69,16 +69,18 @@ terminal_title = ["thread-id", "activity", "thread-name", "project-name"]
 
 如果重新设置过 Codex 标题，请确认仍保留 `thread-id`；可再次运行安装脚本补回，其他标题项会保留。配置文件修改不会刷新已打开会话的旧标题：在各会话中通过 `/title` 启用 Thread ID 并保存，或在方便时重新打开会话。用 `launchctl list dev.y9g.red-green` 检查常驻进程是否有 PID；已加载但没有运行时，可用 `launchctl kickstart gui/$(id -u)/dev.y9g.red-green` 恢复。
 
-### Antigravity CLI
+### Antigravity CLI 与 Antigravity App
 
-运行 `./scripts/install-antigravity.sh` 即可完成一次性配置，日常继续直接运行 `agy`，无需包装命令。脚本会链接 `~/.gemini/antigravity-cli/red-green-status.sh`，并在备份原文件后幂等合并两处配置（符号链接或非法 JSON 时直接中止不覆盖）：
+运行 `./scripts/install-antigravity.sh` 即可完成一次性配置（同时兼容只装 CLI、只装 App 或两者兼装）。脚本会链接 `~/.gemini/antigravity-cli/red-green-status.sh`，并在备份原文件后幂等合并两处配置（符号链接或非法 JSON 时直接中止不覆盖）：
 
-1. `~/.gemini/antigravity-cli/settings.json`：优先写入零输出 `statusLine`（`stack_with_default: true`，保留内置底栏）；若你已有自定义 `statusLine`，自动改用零输出 `title` 槽位；若两者均已自定义，则保留原配置并提示在自定义脚本里把 stdin JSON 同步管道给 `~/.gemini/antigravity-cli/red-green-status.sh statusline`。
-2. `~/.gemini/config/hooks.json`：写入独立的 `"red-green"` 条目，仅订阅 `Stop` 与 `ask_question` 的 `PreToolUse` / `PostToolUse`，并按 `/.gemini/antigravity-cli/` 路径过滤，不影响 Antigravity App、Antigravity IDE 及其他工具调用。
+1. `~/.gemini/antigravity-cli/settings.json`：为 Antigravity CLI 优先写入零输出 `statusLine`（`stack_with_default: true`，保留内置底栏）；若已有自定义 `statusLine`，自动改用零输出 `title` 槽位；若两者均已自定义，则保留原配置并提示在自定义脚本里把 stdin JSON 同步管道给 `~/.gemini/antigravity-cli/red-green-status.sh statusline`。
+2. `~/.gemini/config/hooks.json`：写入独立的 `"red-green"` 条目，订阅 `SessionStart`、`PreInvocation`、`Stop` 与 `ask_question` 的 `PreToolUse` / `PostToolUse`，按 `/.gemini/antigravity-cli/` 与 `/.gemini/antigravity/` 快速分流（CLI 的 `SessionStart`/`PreInvocation` 与 Antigravity IDE 在入口脚本内直接短路放行，不额外拉起 Node.js）。
 
-已验证 **Antigravity CLI (`agy`) 1.5.18 / 1.5.19**。终端聚焦、已阅与前台静默沿用 Apple Terminal、Ghostty 1.3+ 与 tmux 通路；宠物按项目分配皮肤，会话退出或关窗后 1.5 秒内自动离场。账号用量随 `statusLine` 自动采集，按模型组（如 `Gemini`、`Claude / GPT`）展示五小时与七天窗口，同账号多会话不重复计入；未使用过的窗口显示真实 `0%`，缺失、非法或已过期的窗口显示未知（`?`），不伪装为零用量。用量表存在多个额度组时每 8 秒自动轮播（悬停停在当前组），点击也可手动切换并重置计时。开启局域网会话共享后，Antigravity CLI 会话会出现在 Supernote Nomad 与第 10 代 Kindle Paperwhite 的当前会话列表，打开即可阅读并跟随更新；开启设备回复后也可在 Nomad 与 Kindle 上直接回复当前存活会话（不开放历史会话与继续对话）。
+已验证 **Antigravity CLI (`agy`) 1.5.18 / 1.5.19 / 1.5.28** 与 **Antigravity App 2.39.0**（两者共用 `Antigravity` 来源与账号用量，互不冲突，ESP-Mosaico 无需改固件）：
+- **Antigravity CLI**：终端聚焦、已阅与前台静默沿用 Apple Terminal、Ghostty 1.3+ 与 tmux 通路；宠物按项目分配皮肤，退出或关窗后 1.5 秒内自动离场；账号用量随 `statusLine` 实时采集；电纸书（Nomad 与第 10 代 Kindle）支持阅读、跟随更新与当前存活会话回复。
+- **Antigravity App**：顶层会话活跃入场（自动忽略子代理与 Antigravity IDE），点击宠物激活 App 窗口，按 App 窗口级生效前台静默与已完成/异常中止的已阅（轮到你不适用已阅）；原始空闲或已阅后连续 20 分钟无新活动自动离场，退出 App 后 1.5 秒内全部离场。有 App 宠物在场时通过官方 `agy usage --json` 每 60 秒刷新账号用量（与同账号 CLI 不重复计入；未装/未登录 `agy` 时显示未知 `?`）。开启局域网会话共享后，App 会话作为只读可读会话出现在 Nomad 与第 10 代 Kindle 列表中并随新内容自动更新（首期不含电纸书回复、历史会话浏览与继续对话）。
 
-限制：仅支持本机交互式 `agy` 会话，`agy -p` 非交互模式、`agy acp` 编辑器后端、Antigravity App 与 IDE 不在支持范围；`statusLine` 受 CLI 300ms 节流，极短瞬时状态可能合并；若手动停用 `hooks.json` 里的 `red-green`，`ask_question` 弹窗不会触发待确认；电纸书回复要求会话运行在 Apple Terminal、Ghostty 1.3+ 或 tmux 中且回合未在运行中/待确认，不支持历史浏览与继续对话；ESP-Mosaico 已更新固件支持 `Antigravity` 来源展示。恢复安装前配置可使用自动生成的 `.red-green-时间戳.bak` 备份，或移除 `settings.json` 中的对应槽位、`hooks.json` 中的 `"red-green"` 条目并删除 `~/.gemini/antigravity-cli/red-green-status.sh`。
+限制：Antigravity IDE、`agy -p` 非交互模式与 `agy acp` 编辑器后端不在支持范围；CLI 的 `statusLine` 受 300ms 节流约束；App 为单窗口且无公开按会话深度链接，点击宠物仅激活窗口且并行多会话按 App 窗口级静默与已阅；App 的普通命令/文件权限弹窗与产物评审暂无可靠本地确认信号（期间保持运行中，`ask_question` 弹窗可正常进入待确认并同步 Mosaico 卡片）；App 账号用量采集依赖本机安装并登录同账号的 `agy` CLI。恢复安装前配置可使用自动生成的 `.red-green-时间戳.bak` 备份，或移除 `settings.json` 中的对应槽位、`hooks.json` 中的 `"red-green"` 条目并删除 `~/.gemini/antigravity-cli/red-green-status.sh`。
 
 ### Kindle 与 Nomad 首次配对
 

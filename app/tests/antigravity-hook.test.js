@@ -3,15 +3,20 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import {
+  ANTIGRAVITY_APP_TARGET,
+  classifySurface,
   extractLastAssistantText,
   extractLastPendingTool,
   handleEvent,
+  isAppTranscriptPath,
   isCliTranscriptPath,
   isQuestion,
   nextSessionState,
   normalizeQuota,
   opaqueAccountId,
+  resolveAppTranscriptPath,
   resolveTranscriptPath,
 } from "../../hooks/antigravity-state.mjs";
 import { mergeAntigravitySettings } from "../../scripts/merge-antigravity-settings.mjs";
@@ -178,15 +183,23 @@ test("六种状态转换、ask_question 保护、Stop/statusLine 乱序竞态与
     assert.equal(readSession().state, "aborted");
     assert.equal(readSession().detail, "quota exceeded");
 
-    // 9. 非 CLI（Antigravity App / IDE）钩子直接忽略；无 tty 的 headless -p 钩子直接忽略
+    // 9. IDE 钩子直接忽略；无 tty 的 headless -p 钩子直接忽略
     assert.equal(isCliTranscriptPath("/Users/u/.gemini/antigravity/brain/x/transcript.jsonl", ""), false);
+    assert.equal(isAppTranscriptPath("/Users/u/.gemini/antigravity/brain/x/transcript.jsonl", ""), true);
+    assert.equal(classifySurface("/Users/u/.gemini/antigravity-ide/brain/x/transcript.jsonl", ""), "other");
     assert.equal(isCliTranscriptPath("/Users/u/.gemini/antigravity-ide/brain/x/transcript.jsonl", ""), false);
-    const ignoredApp = handleEvent(
+    const ignoredIde = handleEvent(
       "stop",
-      { conversationId: "app-1", transcriptPath: "/Users/u/.gemini/antigravity/brain/app-1/transcript.jsonl", terminationReason: "NO_TOOL_CALL" },
+      { conversationId: "ide-1", transcriptPath: "/Users/u/.gemini/antigravity-ide/brain/ide-1/transcript.jsonl", terminationReason: "NO_TOOL_CALL" },
       { dir, homeDir: home, processContext: ctx }
     );
-    assert.equal(ignoredApp.written, false);
+    assert.equal(ignoredIde.written, false);
+    const ignoredCliPreInvocation = handleEvent(
+      "preinvocation",
+      { conversationId: cid1, transcriptPath: t1, invocationNum: 0 },
+      { dir, homeDir: home, processContext: ctx }
+    );
+    assert.equal(ignoredCliPreInvocation.written, false);
     const ignoredHeadless = handleEvent(
       "stop",
       { conversationId: "headless-1", transcriptPath: path.join(home, ".gemini/antigravity-cli/brain/headless-1/transcript_full.jsonl"), terminationReason: "NO_TOOL_CALL" },
@@ -296,6 +309,8 @@ test("mergeAntigravitySettings 幂等合并、备份、保留自定义 statusLin
     assert.equal(savedSettings.statusLine.stack_with_default, true);
     const savedHooks = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
     assert.ok(savedHooks["user-linter"]);
+    assert.equal(savedHooks["red-green"].SessionStart.length, 1);
+    assert.equal(savedHooks["red-green"].PreInvocation.length, 1);
     assert.equal(savedHooks["red-green"].PreToolUse[0].matcher, "ask_question");
     assert.equal(savedHooks["red-green"].Stop.length, 1);
 
@@ -383,4 +398,134 @@ test("extractLastPendingTool and awaiting transitions attach confirm details", (
   assert.equal(s2.confirm.title, "选择确认");
   assert.match(s2.confirm.body, /用哪个方案/);
   assert.match(s2.confirm.body, /1\. 方案 A/);
+});
+
+test("Antigravity App 完整生命周期、子代理过滤、阅读映射与 shell 快速分流", () => {
+  const dir = makeTempDir("rg-agy-app-status-");
+  const home = makeTempDir("rg-agy-app-home-");
+  try {
+    const cid = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+    const subCid = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb";
+    const logs = path.join(home, ".gemini", "antigravity", "brain", cid, ".system_generated", "logs");
+    fs.mkdirSync(logs, { recursive: true });
+    const full = path.join(logs, "transcript_full.jsonl");
+    const compact = path.join(logs, "transcript.jsonl");
+    fs.writeFileSync(
+      full,
+      [
+        JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>\n检查 App 接入\n</USER_REQUEST>" }),
+        JSON.stringify({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", content: "检查完成，要继续吗？" }),
+      ].join("\n") + "\n"
+    );
+    fs.writeFileSync(compact, "{}\n");
+    assert.equal(resolveAppTranscriptPath(cid, compact, home), full);
+
+    let t = 1_796_970_000_000;
+    const summaryMap = {
+      [cid]: { isSubagent: false, title: "App 接入方案", workspacePath: "/tmp/app-repo" },
+      [subCid]: { isSubagent: true, title: "子代理任务", workspacePath: "/tmp/app-repo" },
+    };
+    const step = (kind, payload) =>
+      handleEvent(kind, payload, {
+        dir,
+        homeDir: home,
+        processContext: { agyPid: null, appPid: 6653, tty: "" },
+        appSummaryLookup: (id) => summaryMap[id] ?? null,
+        now: new Date((t += 1000)),
+      });
+    const sessionFile = path.join(dir, `antigravity-app-${cid}.json`);
+    const readApp = () => JSON.parse(fs.readFileSync(sessionFile, "utf8"));
+
+    // 1. SessionStart -> 空闲，绑定 App 标识、项目名、官方标题与阅读映射
+    step("sessionstart", { conversationId: cid, transcriptPath: compact, cwd: "" });
+    const s0 = readApp();
+    assert.equal(s0.session_id, `app-${cid}`);
+    assert.equal(s0.source, "antigravity");
+    assert.equal(s0.client, "app");
+    assert.equal(s0.app_pid, 6653);
+    assert.equal(s0.tty, ANTIGRAVITY_APP_TARGET);
+    assert.equal(s0.project, "app-repo");
+    assert.equal(s0.title, "App 接入方案");
+    assert.equal(s0.state, "idle");
+    assert.equal(fs.readFileSync(path.join(dir, ".reader", `antigravity-app-${cid}`), "utf8").trim(), full);
+
+    // 2. PreInvocation -> 运行中；同回合重复调用不重置 since 也不重复重写
+    step("preinvocation", { conversationId: cid, transcriptPath: compact, invocationNum: 0 });
+    const s1 = readApp();
+    assert.equal(s1.state, "running");
+    const repeat = step("preinvocation", { conversationId: cid, transcriptPath: compact, invocationNum: 1 });
+    assert.equal(repeat.written, false);
+    assert.equal(readApp().since, s1.since);
+
+    // 3. ask_question -> 待确认（带 Mosaico confirm 卡片与 can_focus），答完恢复运行中
+    step("pretool", {
+      conversationId: cid,
+      transcriptPath: compact,
+      toolCall: { name: "ask_question", args: { questions: [{ question: "确认发布吗？", options: ["是", "否"] }] } },
+    });
+    const s2 = readApp();
+    assert.equal(s2.state, "awaiting");
+    assert.equal(s2.confirm.can_focus, true);
+    assert.match(s2.confirm.body, /确认发布吗/);
+    step("posttool", { conversationId: cid, transcriptPath: compact, toolCall: { name: "ask_question" } });
+    assert.equal(readApp().state, "running");
+
+    // 4. Stop -> 问句收尾进入轮到你；改写为陈述后进入已完成；取消归空闲；错误归异常中止
+    step("stop", { conversationId: cid, transcriptPath: compact, terminationReason: "NO_TOOL_CALL", error: "" });
+    assert.equal(readApp().state, "your_turn");
+
+    fs.appendFileSync(
+      full,
+      [
+        JSON.stringify({ step_index: 2, source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>\n继续\n</USER_REQUEST>" }),
+        JSON.stringify({ step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", content: "已经全部完成。" }),
+      ].join("\n") + "\n"
+    );
+    step("preinvocation", { conversationId: cid, transcriptPath: compact, invocationNum: 0 });
+    step("stop", { conversationId: cid, transcriptPath: compact, terminationReason: "NO_TOOL_CALL", error: "" });
+    assert.equal(readApp().state, "completed");
+
+    step("preinvocation", { conversationId: cid, transcriptPath: compact, invocationNum: 0 });
+    step("stop", { conversationId: cid, transcriptPath: compact, terminationReason: "USER_CANCELED", error: "" });
+    assert.equal(readApp().state, "idle");
+
+    step("preinvocation", { conversationId: cid, transcriptPath: compact, invocationNum: 0 });
+    step("stop", { conversationId: cid, transcriptPath: compact, terminationReason: "ERROR", error: "rate limit" });
+    assert.equal(readApp().state, "aborted");
+    assert.equal(readApp().detail, "rate limit");
+
+    // 5. 子代理会话一律忽略（无论是数据库标记还是 payload.parentConversationId）
+    const sub1 = step("preinvocation", {
+      conversationId: subCid,
+      transcriptPath: path.join(home, ".gemini/antigravity/brain", subCid, "transcript.jsonl"),
+    });
+    assert.equal(sub1.written, false);
+    assert.equal(sub1.reason, "subagent");
+    const sub2 = step("preinvocation", {
+      conversationId: "cccccccc-3333-4333-8333-cccccccccccc",
+      parentConversationId: cid,
+      transcriptPath: path.join(home, ".gemini/antigravity/brain/cccccccc-3333-4333-8333-cccccccccccc/transcript.jsonl"),
+    });
+    assert.equal(sub2.written, false);
+    assert.equal(sub2.reason, "subagent");
+
+    // 6. hooks/antigravity.sh 快速分流：CLI 的 PreInvocation 返回 {} 且不写入；IDE 的 Stop 返回 allow 且不写入
+    const hookScript = new URL("../../hooks/antigravity.sh", import.meta.url).pathname;
+    const cliOut = execFileSync("bash", [hookScript, "hook", "preinvocation"], {
+      input: JSON.stringify({ conversationId: "cli-fast", transcriptPath: "/Users/u/.gemini/antigravity-cli/brain/cli-fast/transcript.jsonl" }),
+      env: { ...process.env, RED_GREEN_STATUS_DIR: dir },
+      encoding: "utf8",
+    });
+    assert.equal(cliOut.trim(), "{}");
+    const ideOut = execFileSync("bash", [hookScript, "hook", "stop"], {
+      input: JSON.stringify({ conversationId: "ide-fast", transcriptPath: "/Users/u/.gemini/antigravity-ide/brain/ide-fast/transcript.jsonl" }),
+      env: { ...process.env, RED_GREEN_STATUS_DIR: dir },
+      encoding: "utf8",
+    });
+    assert.equal(ideOut.trim(), '{"decision":"allow"}');
+    assert.equal(fs.existsSync(path.join(dir, "antigravity-app-ide-fast.json")), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

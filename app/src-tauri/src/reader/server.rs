@@ -318,7 +318,8 @@ fn thread_document(
 }
 
 pub(super) fn supports_reply(key: &str) -> bool {
-    key.starts_with("codex-") || key.starts_with("antigravity-")
+    key.starts_with("codex-")
+        || (key.starts_with("antigravity-") && !key.starts_with("antigravity-app-"))
 }
 
 fn handle(

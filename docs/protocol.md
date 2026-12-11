@@ -1,6 +1,6 @@
 # 状态文件协议
 
-Claude 的会话文件由 hooks 写，用量文件由 status line 脚本写，app 只读；Codex 的状态观察和阅读设备的回复使用文末的 App Server 协议；Antigravity CLI 由 `statusLine` 与极简 `hooks.json` 写同目录的独立状态与用量文件，app 只读并复核进程存活。领域词汇见根目录 [CONTEXT.md](../CONTEXT.md)。
+Claude 的会话文件由 hooks 写，用量文件由 status line 脚本写，app 只读；Codex 的状态观察和阅读设备的回复使用文末的 App Server 协议；Antigravity CLI 与 Antigravity App 由 `statusLine` 与共享 `hooks.json` 写同目录的独立状态与用量文件，app 只读并复核进程存活，同时在 Antigravity App 在场时定期通过官方 `agy usage --json` 刷新账号用量。领域词汇见根目录 [CONTEXT.md](../CONTEXT.md)。
 
 ## 文件
 
@@ -155,7 +155,7 @@ Claude 的会话文件由 hooks 写，用量文件由 status line 脚本写，ap
 安装脚本（`scripts/install-antigravity.sh`）将 `hooks/antigravity.sh` 链接为 `~/.gemini/antigravity-cli/red-green-status.sh`，并幂等写入：
 
 - `~/.gemini/antigravity-cli/settings.json`：优先配置 `statusLine`（`stack_with_default: true`，脚本零输出以保留内置底栏）；已有自定义 `statusLine` 时回退到零输出 `title` 槽位；两槽均被占用时不覆盖，提示在自定义脚本中转发 stdin。
-- `~/.gemini/config/hooks.json`：写入独立 `"red-green"` 条目，仅订阅 `Stop` 与 `matcher: "ask_question"` 的 `PreToolUse` / `PostToolUse`。脚本严格按 `/.gemini/antigravity-cli/` 路径过滤，忽略 Antigravity App、IDE 及无交互终端的 `agy -p` 运行。
+- `~/.gemini/config/hooks.json`：写入独立 `"red-green"` 条目，订阅 `SessionStart`、`PreInvocation`、`Stop` 与 `matcher: "ask_question"` 的 `PreToolUse` / `PostToolUse`。入口脚本在纯 bash 中按 `/.gemini/antigravity-cli/` 与 `/.gemini/antigravity/` 快速分流：CLI 的 `SessionStart` / `PreInvocation` 与 Antigravity IDE（`/.gemini/antigravity-ide/`）均不拉起 Node.js、零额外开销。
 
 基线为 Antigravity CLI 1.5.18。交互式 `agy` 会话以进程身份写入 `~/.claude/session-status/antigravity-pid-<pid>.json`（`source: "antigravity"`、`session_id: "pid-<pid>"`，附 `pid`、`conversation_id`、`title`、`tty`、`project` 等字段）；项目名首次写入即按 Git 根目录锚定。app 侧保持只读，在读取快照与 1.5 秒心跳中通过一次批量 `ps` 校验 `pid` 仍为对应 `tty` 上存活的 `agy` 进程；进程退出后宠物在 1.5 秒内离场。隔离验证注入的不带 `pid` 假文件或设置 `RED_GREEN_DISABLE_ANTIGRAVITY_PID_CHECK=1` 时跳过进程复核。
 
@@ -176,6 +176,23 @@ Claude 的会话文件由 hooks 写，用量文件由 status line 脚本写，ap
 电纸书阅读路径写入 `.reader/antigravity-<conversation_id>`（不进入宠物快照），并自动修正 `agy` 1.5.18 `statusLine` 误指向 `/.gemini/antigravity/` 的路径，优先读取 `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript_full.jsonl`。服务端仅投影 `USER_INPUT`（`USER_EXPLICIT`，剥离 `<USER_REQUEST>` 与系统元数据块）和 `PLANNER_RESPONSE`（`MODEL` 非空 `content`，忽略 `thinking`、`tool_calls` 与 `GENERIC` 工具输出）。会话名优先使用 `conversation_title`，缺席时取首条可见提问。进程退出或同终端切换会话后返回 `410`。开启设备回复权限后，Nomad 与 Kindle 可向当前存活且非 `running`/`awaiting` 的 Antigravity CLI 会话发送一次性凭据回复：服务端核对 `agy` 进程与 `conversation_id` 仍匹配、拒绝含终端控制字符的文本后，经 tmux `paste-buffer -p`、Ghostty 1.3+ `input text` 或 Apple Terminal 括号粘贴不抢焦点送入原终端并回车；Mac 终端继续处理权限确认与 `ask_question`。不开放 Antigravity 历史会话与继续对话。
 
 已知盲区：`statusLine` 有 300ms 节流，短于节流窗口的瞬时状态可能合并；未启用 `hooks.json` 时 `ask_question` 不进入 `awaiting` 且取消与结束仅凭对话记录推断。决策与实测依据见 [ADR 0007](adr/0007-antigravity-cli-integration.md) 与 [设计](superpowers/specs/2026-11-28-antigravity-cli-design.md)。
+
+## Antigravity App 接入
+
+基线为 **Antigravity App 2.39.0**（`com.google.antigravity`，数据目录 `~/.gemini/antigravity/`），与 Antigravity CLI 共用 `source: "antigravity"` 来源与 `~/.gemini/config/hooks.json` 的 `"red-green"` 条目，继续忽略 Antigravity IDE（`~/.gemini/antigravity-ide/`）。
+
+- **会话身份与子代理过滤**：钩子入口识别 `/.gemini/antigravity/` 路径后，只读查询 `~/.gemini/antigravity/conversation_summaries.db`（与 `conversation_parents`）过滤 `nesting_depth > 0` 或存在父会话的子代理，仅跟踪顶层对话，并读取官方会话标题与工作区 URI 兜底。每个顶层会话写入 `~/.claude/session-status/antigravity-app-<conversation_id>.json`（`source: "antigravity"`、`client: "app"`、`session_id: "app-<conversation_id>"`、`app_pid`、`tty: "app:com.google.antigravity"`）；项目名首见按 Git 仓库根目录锚定。
+- **状态映射**：
+  - `SessionStart` / `Stop:USER_CANCELED` → `idle`
+  - `PreInvocation` / `PostToolUse:ask_question` → `running`（同回合多次 `PreInvocation` 保留原 `since`、不重写文件）
+  - `PreToolUse:ask_question` → `awaiting`（携带问题与选项结构化 `confirm` 卡片，`can_focus: true`）
+  - `Stop`（`NO_TOOL_CALL` 等正常收尾）→ 读取 `~/.gemini/antigravity/brain/<cid>/.system_generated/logs/transcript_full.jsonl` 当前回合末条可见答复，按末行问句启发式裁决 `your_turn` / `completed`
+  - `Stop`（`ERROR` / `MAX_INVOCATIONS` / `MAX_FORCED_INVOCATIONS` / `MAX_TOKEN_BUDGET_EXCEEDED` / 非空 `error`）→ `aborted`
+- **离场与超时**：Rust 侧 1.5 秒心跳复核 `app_pid` 仍为 `/Antigravity.app/Contents/MacOS/Antigravity`（退出 App 后全部 App 宠物在 1.5 秒内离场）。`running`、`awaiting`、`your_turn` 及尚未已阅的 `completed` / `aborted` 不因超时离场；原始 `idle` 按 `since`、已阅后的 `completed` / `aborted` 按首次已阅时刻起算，连续 20 分钟（可用 `RED_GREEN_AGY_APP_IDLE_SECS` 覆盖）无新活动后自动离场，且内存记录已过期 `(sid, since)` 防止复活，直到新回合刷新 `since`。
+- **窗口聚焦、前台静默与已阅**：点击宠物或 Mosaico 聚焦调用 `focus_terminal("app:com.google.antigravity")`，仅在 `com.google.antigravity` 运行中时激活窗口（不误拉起已关闭应用）。前台检测识别 `com.google.antigravity` 为前台应用时返回 `app:com.google.antigravity`，按 App 窗口级复用现有前台静默与已阅规则。
+- **账号用量**：当有存活 Antigravity App 宠物在场时，后台线程每 60 秒调用官方 `agy usage --json`（如同时有 Antigravity CLI 在场且 `antigravity-usage.json` 55 秒内已更新则跳过重复调用），`read_usage()` 按较新 `updated_at` 合并文件快照与轮询快照；本机未安装或未登录 `agy` 时写入空分组以展示未知（`?`）。隔离验证设置 `RED_GREEN_DISABLE_ANTIGRAVITY_USAGE_POLL=1` 或 `RED_GREEN_DISABLE_ANTIGRAVITY_PID_CHECK=1` 停用后台轮询。
+- **电纸书可读会话**：阅读映射写入 `.reader/antigravity-app-<conversation_id>`，指向 `~/.gemini/antigravity/brain/<cid>/.system_generated/logs/transcript_full.jsonl`，复用 `reader/antigravity.rs` 增量解析。Nomad 与 Kindle 显示来源为 `Antigravity App`，首期仅只读阅读与自动更新（`supports_reply` 返回 `false`，直接发送回复返回 `405`），会话离场后返回 `410`。
+- **已知盲区与限制**：Antigravity App 2.39.0 的普通命令/文件权限弹窗与产物评审不触发 `hooks.json` 独立确认事件且 `transcript_full.jsonl` 不落盘待确认中间态，期间保持 `running`；单窗口无公开按会话深度链接，点击宠物仅激活窗口且并行多会话按 App 窗口级生效静默与已阅；账号用量依赖本机同账号 `agy`。决策依据见 [ADR 0008](adr/0008-antigravity-app-integration.md)。
 
 ## 阅读设备配对
 

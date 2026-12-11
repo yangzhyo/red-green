@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// 将 red-green 的 Antigravity CLI 配置幂等合并进：
+// 将 red-green 的 Antigravity CLI 与 App 配置幂等合并进：
 // 1. ~/.gemini/antigravity-cli/settings.json（statusLine 优先，stack_with_default: true；被占时回退 title）
-// 2. ~/.gemini/config/hooks.json（仅登记 red-green 的 Stop 与 ask_question 钩子）
+// 2. ~/.gemini/config/hooks.json（登记 red-green 的 SessionStart、PreInvocation、Stop 与 ask_question 钩子）
 // 修改前生成带时间戳的备份；拒绝修改符号链接或非法 JSON。
 
 import fs from "node:fs";
@@ -112,6 +112,20 @@ export function mergeAntigravitySettings({
   }
 
   hooks["red-green"] = {
+    SessionStart: [
+      {
+        type: "command",
+        command: `${scriptPath} hook sessionstart`,
+        timeout: 5,
+      },
+    ],
+    PreInvocation: [
+      {
+        type: "command",
+        command: `${scriptPath} hook preinvocation`,
+        timeout: 5,
+      },
+    ],
     PreToolUse: [
       {
         matcher: "ask_question",
@@ -172,10 +186,10 @@ if (isMain) {
       console.log(`请将自定义 statusLine 脚本收到的 stdin JSON 同步转发给：${DEFAULT_SCRIPT} statusline`);
     }
     if (result.settingsBackup) console.log(`settings.json 备份：${result.settingsBackup}`);
-    console.log(`已合并 Antigravity CLI 钩子（仅 Stop 与 ask_question，按 antigravity-cli 过滤）：${result.hooksPath}`);
+    console.log(`已合并 Antigravity CLI / App 钩子（SessionStart、PreInvocation、Stop 与 ask_question，忽略 IDE）：${result.hooksPath}`);
     if (result.hooksBackup) console.log(`hooks.json 备份：${result.hooksBackup}`);
   } catch (e) {
-    console.error(`Antigravity CLI 接入配置失败：${e.message}`);
+    console.error(`Antigravity 接入配置失败：${e.message}`);
     process.exit(1);
   }
 }

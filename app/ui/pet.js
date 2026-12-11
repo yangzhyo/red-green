@@ -84,7 +84,12 @@ function render(m) {
     claude: "Claude Code",
   };
   // 名字截断后窗口内唯一能看全名的地方是这里：全名与近况合并进 tooltip
-  const source = SOURCE_NAME[m.source] ?? "Claude Code";
+  const source =
+    m.source === "antigravity"
+      ? m.client === "app" || String(m.session_id ?? "").startsWith("antigravity-app-")
+        ? "Antigravity App"
+        : "Antigravity CLI"
+      : (SOURCE_NAME[m.source] ?? "Claude Code");
   tag.title = `${source} · ${project}${m.detail ? ` — ${m.detail}` : ""}`;
 }
 

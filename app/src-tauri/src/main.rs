@@ -21,6 +21,7 @@ use red_green::output::{
 };
 
 static CODEX: LazyLock<Mutex<Snapshot>> = LazyLock::new(|| Mutex::new(Snapshot::default()));
+static ANTIGRAVITY_APP_USAGE: LazyLock<Mutex<Value>> = LazyLock::new(|| Mutex::new(Value::Null));
 static CONFIRM_HUB: LazyLock<Mutex<Option<ConfirmHub>>> = LazyLock::new(|| Mutex::new(None));
 
 fn status_dir() -> PathBuf {
@@ -105,10 +106,16 @@ fn read_usage() -> Value {
             .usage
             .clone()
     };
-    let antigravity = std::fs::read_to_string(status_dir().join(ANTIGRAVITY_USAGE_FILE))
+    let antigravity_file = std::fs::read_to_string(status_dir().join(ANTIGRAVITY_USAGE_FILE))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or(Value::Null);
+    let antigravity_polled = ANTIGRAVITY_APP_USAGE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let antigravity =
+        red_green::antigravity::merge_usage_snapshots(antigravity_file, antigravity_polled);
     serde_json::json!({"claude":claude,"codex":codex,"antigravity":antigravity})
 }
 
@@ -435,8 +442,29 @@ end tell"#
     }
 }
 
+fn focus_antigravity_app() -> String {
+    let script = format!(
+        r#"if application id "{}" is running then
+    tell application id "{}" to activate
+    return "app=ok"
+end if
+return "app=not_running""#,
+        red_green::antigravity::APP_BUNDLE_ID,
+        red_green::antigravity::APP_BUNDLE_ID
+    );
+    match osascript(&script) {
+        Ok(status) => status,
+        Err(e) => format!("app_err={e}"),
+    }
+}
+
 #[tauri::command]
 fn focus_terminal(tty: String) {
+    if tty == red_green::antigravity::APP_TARGET {
+        let msg = focus_antigravity_app();
+        dbg_log(&format!("focus_terminal target={tty} {msg}"));
+        return;
+    }
     if tty.is_empty() || !tty.starts_with("/dev/tty") {
         return;
     }
@@ -634,6 +662,9 @@ fn frontmost_tty_impl() -> Option<String> {
         r#"tell application "System Events" to return bundle identifier of first process whose frontmost is true"#,
     )
     .ok()?;
+    if front == red_green::antigravity::APP_BUNDLE_ID {
+        return Some(red_green::antigravity::APP_TARGET.to_string());
+    }
     // 各终端分开问：一段脚本里写 tell application "Ghostty"，没装 Ghostty 的机器上整段编译失败
     let s = match Host::ALL.into_iter().find(|h| h.bundle_id() == front)? {
         Host::AppleTerminal => osascript(
@@ -678,7 +709,9 @@ fn submit_output(
             at: runtime::now_ms(),
         })
         .map_err(|e| e.to_string())?;
-    reader_menu::update_acknowledged(acknowledged.unwrap_or_default());
+    let ack = acknowledged.unwrap_or_default();
+    red_green::antigravity::record_app_acknowledged(&ack);
+    reader_menu::update_acknowledged(ack);
     Ok(())
 }
 #[tauri::command]
@@ -749,6 +782,67 @@ fn start_codex_observer(app: AppHandle) {
             if changed {
                 let _ = app.emit("sessions-changed", read_snapshot());
                 let _ = app.emit("usage-changed", read_usage());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+    });
+}
+
+fn start_antigravity_usage_poller(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut last_poll: Option<std::time::Instant> = None;
+        loop {
+            let snapshot = read_snapshot();
+            let has_app = snapshot.iter().any(red_green::antigravity::is_app_session);
+            let has_cli = snapshot.iter().any(|s| {
+                s["source"].as_str() == Some("antigravity")
+                    && !red_green::antigravity::is_app_session(s)
+            });
+            if !has_app {
+                last_poll = None;
+                let cleared = {
+                    let mut guard = ANTIGRAVITY_APP_USAGE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if guard.is_null() {
+                        false
+                    } else {
+                        *guard = Value::Null;
+                        true
+                    }
+                };
+                if cleared {
+                    let _ = app.emit("usage-changed", read_usage());
+                }
+            } else if last_poll.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
+                let now_sec = red_green::antigravity::now_unix_secs();
+                let cli_file_fresh = has_cli
+                    && std::fs::read_to_string(status_dir().join(ANTIGRAVITY_USAGE_FILE))
+                        .ok()
+                        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                        .and_then(|v| v["updated_at"].as_i64())
+                        .is_some_and(|ts| now_sec - ts < 55);
+                if !cli_file_fresh {
+                    let prev_effective = read_usage();
+                    let next = red_green::antigravity::poll_agy_usage(now_sec).unwrap_or_else(
+                        || serde_json::json!({"updated_at": now_sec, "groups": []}),
+                    );
+                    {
+                        let mut guard = ANTIGRAVITY_APP_USAGE
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *guard = next;
+                    }
+                    let next_effective = read_usage();
+                    let changed = prev_effective["antigravity"]["groups"]
+                        != next_effective["antigravity"]["groups"]
+                        || prev_effective["antigravity"]["account_id"]
+                            != next_effective["antigravity"]["account_id"];
+                    if changed {
+                        let _ = app.emit("usage-changed", next_effective);
+                    }
+                }
+                last_poll = Some(std::time::Instant::now());
             }
             std::thread::sleep(std::time::Duration::from_millis(1500));
         }
@@ -894,6 +988,11 @@ fn main() {
 
             if std::env::var_os("RED_GREEN_DISABLE_CODEX").is_none() {
                 start_codex_observer(app.handle().clone());
+            }
+            if std::env::var_os("RED_GREEN_DISABLE_ANTIGRAVITY_USAGE_POLL").is_none()
+                && std::env::var_os("RED_GREEN_DISABLE_ANTIGRAVITY_PID_CHECK").is_none()
+            {
+                start_antigravity_usage_poller(app.handle().clone());
             }
 
             let handle = app.handle().clone();
